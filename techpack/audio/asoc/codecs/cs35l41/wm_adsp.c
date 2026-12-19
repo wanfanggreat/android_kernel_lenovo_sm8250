@@ -495,9 +495,12 @@ static const char *wm_vpu_fw_text[WM_VPU_NUM_FW] = {
 	[WM_VPU_FW_MISC] = "Misc",
 };
 
-#define CAL_R_DEFAULT 8392
-
-#define AMBIENT_DEFAULT 30
+/*
+ * No CAL_R/ambient defaults are seeded in wm_halo_init(): stock
+ * wm_halo_init() contains no calibration initialisation at all.
+ * This constant is only the stock HAL checksum rule
+ * (CAL_CHECKSUM = CAL_R + 1) used when CAL_Z is explicitly set.
+ */
 #define CAL_STATUS_DEFAULT 1
 
 static const char *wm_adsp_fw_text[WM_ADSP_NUM_FW] = {
@@ -1000,7 +1003,9 @@ static int wm_adsp_cal_z_put(struct snd_kcontrol *kcontrol,
 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
 
 	dsp->cal_z = ucontrol->value.enumerated.item[0];
+	dsp->cal_z_valid = true;
 	dsp->cal_chksum = dsp->cal_z + CAL_STATUS_DEFAULT;
+	dsp->cal_chksum_valid = true;
 
 	pr_info("put cal_z = %d, cal_checksum = %d\n", dsp->cal_z,
 		dsp->cal_chksum);
@@ -1029,6 +1034,7 @@ static int wm_adsp_ambient_put(struct snd_kcontrol *kcontrol,
 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
 
 	dsp->ambient = ucontrol->value.enumerated.item[0];
+	dsp->ambient_valid = true;
 
 	pr_info("put ambient = %d\n", dsp->ambient);
 
@@ -1056,6 +1062,7 @@ static int wm_adsp_cal_status_put(struct snd_kcontrol *kcontrol,
 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
 
 	dsp->cal_status = ucontrol->value.enumerated.item[0];
+	dsp->cal_status_valid = true;
 
 	pr_info("put calib status = %d\n", dsp->cal_status);
 
@@ -1084,6 +1091,7 @@ static int wm_adsp_cal_chksum_put(struct snd_kcontrol *kcontrol,
 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
 
 	dsp->cal_chksum = ucontrol->value.enumerated.item[0];
+	dsp->cal_chksum_valid = true;
 
 	pr_info("put calib checksum = %d\n", dsp->cal_chksum);
 
@@ -4337,15 +4345,36 @@ static int wm_adsp_k_ctl_put(struct wm_adsp *dsp, const char *name, int value)
  * "protection"/"calibration", or the static table name), not by the
  * old enum indices 9/10/11 which never match when DT firmware
  * overrides are in use (dsp->fw is then 0/1).  Controls are addressed
- * by subname via wm_adsp_write_ctl()/wm_adsp_read_ctl(), matching how
+ * by subname via wm_adsp_write_ctl(), matching how
  * wm_adsp_create_control() generates the dynamic kcontrols, instead
  * of the hardcoded "RCV DSP1X Protection cd ..." kcontrol names that
  * do not exist on this platform (component prefixes are SPK1..4).
- * Values are the existing defaults from wm_halo_init()
- * (cal_z/cal_status/cal_chksum/ambient); no protection thresholds,
- * gains or boost voltages are changed here.  The Xiaomi-only
- * ultrasonic/LRCLK-delay blocks of the old implementation are
- * dropped (not defined on this platform).
+ *
+ * Stock evidence (ZUI 15.0.485 audio_cirrus_wm_adsp.ko): the stock
+ * kernel has no apply-calibration step at all.  wm_halo_init()
+ * initialises no cal fields, wm_halo_boot_work() only reads
+ * firmware coefficients into control caches, and wm_halo_event(2)
+ * only syncs controls already marked set.  Per-speaker factory
+ * calibration is written by the stock HAL
+ * (audio_extn_spkr_prot_calib_init) from
+ * /mnt/vendor/persist/audio/spk_{1..4}_{cal_r,ambient} directly to
+ * the "SPKn DSP1X protection cd CAL_R/CAL_STATUS/CAL_CHECKSUM/
+ * CAL_AMBIENT" coeff controls, setting ctl->set and ctl->cache;
+ * wm_coeff_sync_controls() below in wm_halo_event() is then the
+ * last writer before HALO_CORE_EN on every power-up.
+ *
+ * The legacy "DSP Set CAL_*" controls in this tree are used by
+ * neither the stock HAL nor mixer_paths; they only stage values
+ * in dsp->cal_*.  Only fields explicitly written through them
+ * (the *_valid flags) are pushed here, and this runs before
+ * wm_coeff_sync_controls() so a HAL-written coeff cache still
+ * wins.  Pushing seeded defaults (the old 8392/1/8393/30 table,
+ * identical for all four amps) overwrote the per-speaker
+ * firmware/HAL calibration in DSP memory whenever the HAL had
+ * not (yet) set the coeff cache.  DC_OFFSET_HOLD_TIME is likewise
+ * left at its firmware default: neither stock kernel nor stock
+ * HAL writes it on this platform.  No protection thresholds,
+ * gains or boost values are touched here.
  */
 static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 {
@@ -4355,55 +4384,63 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 	struct wm_adsp *dsp = &dsps[w->shift];
 	const char *fw_name = wm_adsp_get_fw_name(dsp);
 	__be32 val;
-	__be32 readback;
 	int ret;
-
-	adsp_info(dsp, "Applying calibration for fw '%s' (fw=%d)\n",
-		  fw_name, dsp->fw);
 
 	if (!strcmp(fw_name, "protection") || !strcmp(fw_name, "Protection") ||
 	    dsp->fw == WM_ADSP_FW_SPK_PROT) {
-		val = cpu_to_be32(dsp->cal_z);
-		ret = wm_adsp_write_ctl(dsp, "CAL_R", &val, sizeof(val));
-		if (ret)
-			adsp_warn(dsp, "CAL_R write failed: %d\n", ret);
+		if (!dsp->cal_z_valid && !dsp->cal_status_valid &&
+		    !dsp->cal_chksum_valid)
+			adsp_dbg(dsp,
+				 "No explicit DSP Set calibration; keeping firmware/HAL values\n");
 
-		val = cpu_to_be32(dsp->cal_status);
-		ret = wm_adsp_write_ctl(dsp, "CAL_STATUS", &val, sizeof(val));
-		if (ret)
-			adsp_warn(dsp, "CAL_STATUS write failed: %d\n", ret);
+		if (dsp->cal_z_valid) {
+			val = cpu_to_be32(dsp->cal_z);
+			ret = wm_adsp_write_ctl(dsp, "CAL_R", &val,
+						sizeof(val));
+			if (ret)
+				adsp_warn(dsp, "CAL_R write failed: %d\n",
+					  ret);
+		}
 
-		val = cpu_to_be32(dsp->cal_chksum);
-		ret = wm_adsp_write_ctl(dsp, "CAL_CHECKSUM", &val,
-					sizeof(val));
-		if (ret)
-			adsp_warn(dsp, "CAL_CHECKSUM write failed: %d\n", ret);
+		if (dsp->cal_status_valid) {
+			val = cpu_to_be32(dsp->cal_status);
+			ret = wm_adsp_write_ctl(dsp, "CAL_STATUS", &val,
+						sizeof(val));
+			if (ret)
+				adsp_warn(dsp,
+					  "CAL_STATUS write failed: %d\n",
+					  ret);
+		}
 
-		/* DC_OFFSET_HOLD_TIME (alg 0x400a4), hold time = 0x96 */
-		val = cpu_to_be32(150);
-		ret = wm_adsp_write_ctl(dsp, "DC_OFFSET_HOLD_TIME", &val,
-					sizeof(val));
-		if (ret)
-			adsp_warn(dsp,
-				  "DC_OFFSET_HOLD_TIME write failed: %d\n",
-				  ret);
+		if (dsp->cal_chksum_valid) {
+			val = cpu_to_be32(dsp->cal_chksum);
+			ret = wm_adsp_write_ctl(dsp, "CAL_CHECKSUM", &val,
+						sizeof(val));
+			if (ret)
+				adsp_warn(dsp,
+					  "CAL_CHECKSUM write failed: %d\n",
+					  ret);
+		}
 
-		ret = wm_adsp_read_ctl(dsp, "CAL_R", &readback,
-				       sizeof(readback));
-		if (!ret)
-			adsp_dbg(dsp, "CAL_R readback: 0x%x\n",
-				 be32_to_cpu(readback));
 	} else if (!strcmp(fw_name, "calibration") ||
 		   !strcmp(fw_name, "diag") || !strcmp(fw_name, "Diag") ||
 		   !strcmp(fw_name, "Diag Z") ||
 		   dsp->fw == WM_ADSP_FW_CALIB ||
 		   dsp->fw == WM_ADSP_FW_DIAG) {
-		adsp_warn(dsp, "Set ambient %d, only for Diagnostic\n",
-			  dsp->ambient);
-		val = cpu_to_be32(dsp->ambient);
-		ret = wm_adsp_write_ctl(dsp, "CAL_AMBIENT", &val, sizeof(val));
-		if (ret)
-			adsp_warn(dsp, "CAL_AMBIENT write failed: %d\n", ret);
+		if (dsp->ambient_valid) {
+			adsp_dbg(dsp, "Set ambient %d, only for Diagnostic\n",
+				 dsp->ambient);
+			val = cpu_to_be32(dsp->ambient);
+			ret = wm_adsp_write_ctl(dsp, "CAL_AMBIENT", &val,
+						sizeof(val));
+			if (ret)
+				adsp_warn(dsp,
+					  "CAL_AMBIENT write failed: %d\n",
+					  ret);
+		} else {
+			adsp_dbg(dsp,
+				 "No explicit DSP Set ambient; keeping firmware/HAL value\n");
+		}
 	} else {
 		adsp_warn(dsp,
 			  "Unknown firmware '%s' (fw=%d), skipping calibration\n",
@@ -4683,10 +4720,13 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	dsp->tx_rate_cache =
 		kcalloc(dsp->n_tx_channels, sizeof(u8), GFP_KERNEL);
 
-	dsp->ambient = AMBIENT_DEFAULT;
-	dsp->cal_z = CAL_R_DEFAULT;
-	dsp->cal_status = CAL_STATUS_DEFAULT;
-	dsp->cal_chksum = CAL_R_DEFAULT + CAL_STATUS_DEFAULT;
+	/*
+	 * No calibration seeding here (stock wm_halo_init() does
+	 * none): dsp->cal_* stay zero and the *_valid flags false
+	 * until explicitly written via the "DSP Set ..." controls,
+	 * so wm_halo_apply_calibration() writes nothing by default
+	 * and cannot clobber firmware/HAL calibration.
+	 */
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_halo_init);

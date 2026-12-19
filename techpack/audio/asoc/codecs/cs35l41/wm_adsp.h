@@ -97,6 +97,17 @@ struct wm_adsp {
 	int ambient;
 	int cal_status;
 	int cal_chksum;
+	/*
+	 * Set only when the matching legacy "DSP Set ..." control was
+	 * explicitly written.  wm_halo_apply_calibration() must never
+	 * push the zero-initialised (or any seeded default) values to
+	 * the DSP: per-speaker factory calibration arrives through the
+	 * coeff controls (stock HAL) and firmware defaults otherwise.
+	 */
+	bool cal_z_valid;
+	bool ambient_valid;
+	bool cal_status_valid;
+	bool cal_chksum_valid;
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;
