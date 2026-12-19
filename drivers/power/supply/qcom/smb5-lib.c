@@ -21,6 +21,8 @@
 #include "storm-watch.h"
 #include "schgm-flash.h"
 
+#define BQ27541_PSY_NAME	"bq27541-0"
+
 #define smblib_err(chg, fmt, ...)		\
 	pr_err("%s: %s: " fmt, chg->name,	\
 		__func__, ##__VA_ARGS__)	\
@@ -955,6 +957,55 @@ int smblib_get_prop_from_bms(struct smb_charger *chg,
 	return rc;
 }
 
+int smblib_get_prop_from_exfg(struct smb_charger *chg,
+				enum power_supply_property psp,
+				union power_supply_propval *val)
+{
+	int rc;
+
+	if (chg->exfg_psy) {
+		rc = power_supply_get_property(chg->exfg_psy, psp, val);
+		return rc;
+	}
+
+	return smblib_get_prop_from_bms(chg, psp, val);
+}
+
+void smblib_scale_batt_capacity(struct smb_charger *chg,
+				union power_supply_propval *val)
+{
+	union power_supply_propval cycle_val = { 0 };
+	int scaled;
+
+	/*
+	 * Apply the OEM capacity multiplier only when both the capacity value
+	 * and the cycle count come from the external BQ27541 gauge. Never
+	 * scale fake_capacity or the internal BMS/FG capacity, and keep the
+	 * unscaled capacity if the external cycle count cannot be read.
+	 */
+	if (chg->fake_capacity >= 0 || !chg->exfg_psy)
+		return;
+
+	if (power_supply_get_property(chg->exfg_psy,
+				      POWER_SUPPLY_PROP_CYCLE_COUNT,
+				      &cycle_val) < 0)
+		return;
+
+	if (cycle_val.intval < 150)
+		scaled = val->intval;
+	else if (cycle_val.intval < 400)
+		scaled = val->intval * 108 / 100;
+	else if (cycle_val.intval < 410)
+		scaled = val->intval * 113 / 100;
+	else
+		scaled = val->intval * 120 / 100;
+
+	if (scaled >= 100)
+		scaled = 100;
+
+	val->intval = scaled;
+}
+
 void smblib_apsd_enable(struct smb_charger *chg, bool enable)
 {
 	int rc;
@@ -1116,6 +1167,12 @@ static int smblib_notifier_call(struct notifier_block *nb,
 			chg->bms_psy = psy;
 		if (ev == PSY_EVENT_PROP_CHANGED)
 			schedule_work(&chg->bms_update_work);
+	}
+
+	if (!strcmp(psy->desc->name, BQ27541_PSY_NAME)) {
+		if (!chg->exfg_psy)
+			chg->exfg_psy =
+				power_supply_get_by_name(BQ27541_PSY_NAME);
 	}
 
 	if (chg->jeita_configured == JEITA_CFG_NONE)
@@ -1939,10 +1996,18 @@ int smblib_get_prop_batt_present(struct smb_charger *chg,
 int smblib_get_prop_batt_capacity(struct smb_charger *chg,
 				  union power_supply_propval *val)
 {
-	int rc = -EINVAL;
+	int rc;
 
 	if (chg->fake_capacity >= 0) {
 		val->intval = chg->fake_capacity;
+		return 0;
+	}
+
+	if (chg->exfg_psy) {
+		rc = power_supply_get_property(chg->exfg_psy,
+					POWER_SUPPLY_PROP_CAPACITY, val);
+		if (rc < 0)
+			return rc;
 		return 0;
 	}
 
@@ -8252,6 +8317,8 @@ int smblib_init(struct smb_charger *chg)
 				"Couldn't register notifier rc=%d\n", rc);
 			return rc;
 		}
+
+		chg->exfg_psy = power_supply_get_by_name(BQ27541_PSY_NAME);
 		break;
 	case PARALLEL_SLAVE:
 		break;
@@ -8293,6 +8360,10 @@ int smblib_deinit(struct smb_charger *chg)
 		cancel_delayed_work_sync(&chg->role_reversal_check);
 		cancel_delayed_work_sync(&chg->pr_swap_detach_work);
 		power_supply_unreg_notifier(&chg->nb);
+		if (chg->exfg_psy) {
+			power_supply_put(chg->exfg_psy);
+			chg->exfg_psy = NULL;
+		}
 		smblib_destroy_votables(chg);
 		qcom_step_chg_deinit();
 		qcom_batt_deinit();
