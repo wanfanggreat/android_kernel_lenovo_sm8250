@@ -527,8 +527,20 @@ static int cs35l41_fast_switch_en_put(struct snd_kcontrol *kcontrol,
 		snd_soc_kcontrol_component(kcontrol);
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(component);
+	bool en = ucontrol->value.integer.value[0];
 
-	cs35l41->fast_switch_en = ucontrol->value.integer.value[0];
+	/*
+	 * Stock cs35l41_fast_switch_en_put downloads the currently
+	 * selected delta file on a 0 -> non-0 transition.  Gate on
+	 * dsp.running so enabling fast-switch while in ASP mode
+	 * (no DSP controls loaded) only caches the flag.
+	 */
+	if (en && !cs35l41->fast_switch_en && cs35l41->dsp.running) {
+		cs35l41->fast_switch_en = en;
+		return cs35l41_do_fast_switch(cs35l41);
+	}
+
+	cs35l41->fast_switch_en = en;
 
 	return 0;
 }
@@ -1144,6 +1156,36 @@ static const struct reg_sequence cs35l41_pdn_patch[] = {
 	{ 0x00000040, 0x00000033 },
 };
 
+/*
+ * Refresh pcm_source_dsp from CS35L41_DAC_PCM1_SRC (stock
+ * cs35l41_pcm_source_event): 0x32 (DSP) -> true, 0x08 (ASP) -> false,
+ * unless cirrus,disable-wake-ctrl is set.  Used by the POST_PMD
+ * mailbox condition in cs35l41_main_amp_event (stock event 8 only
+ * sends PAUSE/STOP_PRE_REINIT when running && pcm_source_dsp).
+ */
+static void cs35l41_pcm_source_event(struct cs35l41_private *cs35l41)
+{
+	unsigned int val;
+	int ret;
+
+	if (cs35l41->pdata.disable_wake_ctrl)
+		return;
+
+	ret = regmap_read(cs35l41->regmap, CS35L41_DAC_PCM1_SRC, &val);
+	if (ret) {
+		dev_warn(cs35l41->dev, "pcm_source read failed: %d\n", ret);
+		return;
+	}
+	val &= CS35L41_ASP_SOURCE_MASK;
+	if (val == 0x32)
+		cs35l41->pcm_source_dsp = true;
+	else if (val == 0x08)
+		cs35l41->pcm_source_dsp = false;
+
+	dev_dbg(cs35l41->dev, "pcm_source_dsp=%d (src=0x%x)\n",
+		cs35l41->pcm_source_dsp, val);
+}
+
 static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 				  struct snd_kcontrol *kcontrol, int event)
 {
@@ -1157,6 +1199,7 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 	bool pdn;
 	unsigned int val;
 	dev_info(cs35l41->dev, "%s: event = %d.\n", __func__, event);
+	cs35l41_pcm_source_event(cs35l41);
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
@@ -1182,7 +1225,7 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 				     cs35l41->amp_enable);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		if (cs35l41->dsp.running) {
+		if (cs35l41->dsp.running && cs35l41->pcm_source_dsp) {
 			regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK2,
 				     0xFFFFFFFF);
 			//Unmute PA if DC are less than 3 times, or keep muted state
@@ -2232,6 +2275,29 @@ static int cs35l41_handle_of_data(struct device *dev,
 	pdata->lrclk_frc =
 		of_property_read_bool(np, "cirrus,lrclk-force-output");
 	pdata->amp_gain_zc = of_property_read_bool(np, "cirrus,amp-gain-zc");
+
+	/*
+	 * Optional stock DT properties.  runtime-channel-switch is
+	 * present (=1) on this platform's DT; it is parsed for parity
+	 * (no runtime channel-swap behaviour is implemented here --
+	 * rotation handling lives in the HAL via DSP CH_BAL controls).
+	 * disable-wake-ctrl gates cs35l41_pcm_source_event().
+	 * tuning-has-prefix/fwname-use-revid/hibernate-enable are
+	 * stored only: wmfw naming and hibernate are not implemented,
+	 * and this platform's DT does not set them.
+	 */
+	ret = of_property_read_u32(np, "cirrus,runtime-channel-switch",
+				   &val);
+	if (ret >= 0)
+		pdata->runtime_channel_switch = (val != 0);
+	pdata->disable_wake_ctrl =
+		of_property_read_bool(np, "cirrus,disable-wake-ctrl");
+	pdata->tuning_has_prefix =
+		of_property_read_bool(np, "cirrus,tuning-has-prefix");
+	pdata->fwname_use_revid =
+		of_property_read_bool(np, "cirrus,fwname-use-revid");
+	pdata->hibernate_enable =
+		of_property_read_bool(np, "cirrus,hibernate-enable");
 
 	if (of_property_read_u32(np, "cirrus,temp-warn_threshold", &val) >= 0)
 		pdata->temp_warn_thld = val | CS35L41_VALID_PDATA;
