@@ -101,6 +101,9 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 					unsigned int freq, int dir);
 static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 				   enum cs35l41_cspl_mboxcmd cmd);
+static int cs35l41_restore(struct cs35l41_private *cs35l41);
+static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41);
+static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41);
 
 static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kcontrol, int event)
@@ -120,6 +123,22 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 		return 0;
 	case SND_SOC_DAPM_PRE_PMD:
 		if (cs35l41->halo_booted == false) {
+			/* Stock cs35l41_dsp_power_ev (0x103ac8) event 4:
+			 * cancel pending hibernate entry, wake the part if
+			 * it is hibernating, then mark the hibernate state
+			 * NOT_LOADED (unless INCOMPATIBLE) before the HALO
+			 * early/event teardown below.  exit_hibernate() is a
+			 * no-op unless the state is STANDBY, so this is inert
+			 * when hibernate is gated off (INCOMPATIBLE).
+			 */
+			cancel_delayed_work(&cs35l41->hibernate_work);
+			mutex_lock(&cs35l41->hb_lock);
+			cs35l41_exit_hibernate(cs35l41);
+			mutex_unlock(&cs35l41->hb_lock);
+			if (cs35l41->hibernate_state !=
+			    CS35L41_HIBERNATE_INCOMPATIBLE)
+				cs35l41->hibernate_state =
+					CS35L41_HIBERNATE_NOT_LOADED;
 			/* early_event clears dsp.booted, wm_halo_event
 			 * PRE_PMD clears dsp.running */
 			wm_halo_early_event(w, kcontrol, event);
@@ -205,6 +224,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				cs35l41->halo_booted = false;
 				return -EINVAL;
 			}
+			cs35l41->cspl_sts_last = fw_status;
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
 			dev_info(cs35l41->dev,
@@ -222,6 +242,322 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 	default:
 		return 0;
 	}
+}
+
+/*
+ * Control registers cached on hibernate entry and rewritten on
+ * exit (stock cs35l41_ctl_cache_regs, .rodata 0x10c1b8:
+ * 0x4c00,0x4c40,0x4c44,0x4c20,0x4c24,0x4c28,0x4c2c,0x4810,0x6c04,
+ * 0x6000,0x2014,0x2018,0x3800,0x3804).
+ */
+static const unsigned int cs35l41_ctl_cache_regs[CS35L41_CTRL_CACHE_SIZE] = {
+	CS35L41_DAC_PCM1_SRC,
+	CS35L41_DSP1_RX1_SRC,
+	CS35L41_DSP1_RX2_SRC,
+	CS35L41_ASP_TX1_SRC,
+	CS35L41_ASP_TX2_SRC,
+	CS35L41_ASP_TX3_SRC,
+	CS35L41_ASP_TX4_SRC,
+	CS35L41_SP_FRAME_TX_SLOT,
+	CS35L41_AMP_GAIN_CTRL,
+	CS35L41_AMP_DIG_VOL_CTRL,
+	CS35L41_PWR_CTRL1,
+	CS35L41_PWR_CTRL2,
+	CS35L41_BSTCVRT_VCTRL1,
+	CS35L41_BSTCVRT_VCTRL2,
+};
+
+/*
+ * Enter hibernate (stock cs35l41_hibernate_work, 0x101bd0):
+ * cache the control registers, mask all IRQs, clear the DSP/AP
+ * mailbox sticky bits, kick WAKESRC, send CSPL mailbox cmd 5
+ * (HIBERNATE) and freeze the regmap cache.  Caller holds hb_lock.
+ */
+static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41)
+{
+	int i;
+
+	if (cs35l41->hibernate_state == CS35L41_HIBERNATE_STANDBY)
+		return 0;
+
+	for (i = 0; i < CS35L41_CTRL_CACHE_SIZE; i++)
+		regmap_read(cs35l41->regmap, cs35l41_ctl_cache_regs[i],
+			   &cs35l41->ctl_cache[i]);
+
+	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0xFFFFFFFF);
+	if (cs35l41->irq > 0)
+		disable_irq(cs35l41->irq);
+
+	/* Reset DSP sticky bit */
+	regmap_write(cs35l41->regmap, CS35L41_IRQ2_STATUS2,
+	     1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT);
+
+	/* Reset AP sticky bit */
+	regmap_write(cs35l41->regmap, CS35L41_IRQ1_STATUS2,
+	     1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
+
+	regmap_write(cs35l41->regmap, CS35L41_WAKESRC_CTL, 0x88);
+	regmap_write(cs35l41->regmap, CS35L41_WAKESRC_CTL, 0x188);
+	regmap_write(cs35l41->regmap, CS35L41_CSPL_MBOX_CMD_DRV,
+	     CSPL_MBOX_CMD_HIBERNATE);
+
+	regcache_cache_only(cs35l41->regmap, true);
+	cs35l41->hibernate_state = CS35L41_HIBERNATE_STANDBY;
+
+	return 0;
+}
+
+static void cs35l41_wait_for_pwrmgt_sts(struct cs35l41_private *cs35l41)
+{
+	unsigned int val = CS35L41_WR_PEND_STS_MASK;
+	int i;
+
+	/* Stock polls PWRMGT_STS up to 10 times with no sleep while
+	 * the write-pending bit is set (exit_hibernate retry path).
+	 */
+	for (i = 0; i < 10; i++) {
+		regmap_read(cs35l41->regmap, CS35L41_PWRMGT_STS, &val);
+		if (!(val & CS35L41_WR_PEND_STS_MASK))
+			break;
+	}
+}
+
+/*
+ * Exit hibernate (stock cs35l41_exit_hibernate, 0x103600):
+ * refresh the ctl cache, go live, poll mailbox cmd 6
+ * (OUT_OF_HIBERNATE) until CSPL status reads PAUSED (5 outer
+ * retries of 10 polls, with the WAKESRC/PWRMGT_CTL kick between
+ * retries), then drop the regcache region, rewrite the ctl
+ * cache, run the full cs35l41_restore() (up to 5 attempts) and
+ * re-enable the IRQ.  Caller holds hb_lock.  Does not touch
+ * halo_booted, dsp.running/booted or calibration staging: the
+ * hibernate state is the only state owned here.
+ */
+static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41)
+{
+	int i, ret = 0, retries;
+	unsigned int status = 0;
+	bool woke = false;
+
+	if (cs35l41->hibernate_state != CS35L41_HIBERNATE_STANDBY)
+		return 0;
+
+	for (i = 0; i < CS35L41_CTRL_CACHE_SIZE; i++)
+		regmap_read(cs35l41->regmap, cs35l41_ctl_cache_regs[i],
+			   &cs35l41->ctl_cache[i]);
+
+	regcache_cache_only(cs35l41->regmap, false);
+
+	for (retries = 5; retries > 0 && !woke; retries--) {
+		int timeout;
+
+		for (timeout = 10; timeout > 0 && !woke; timeout--) {
+			regmap_write(cs35l41->regmap, CS35L41_CSPL_MBOX_CMD_DRV,
+			     CSPL_MBOX_CMD_OUT_OF_HIBERNATE);
+			usleep_range(1000, 1100);
+			ret = regmap_read(cs35l41->regmap,
+			  CS35L41_CSPL_MBOX_STS, &status);
+			if (ret < 0)
+				dev_err(cs35l41->dev,
+				 "%s: mbox status read fail\n",
+				 "cs35l41_exit_hibernate");
+			if (status == CSPL_MBOX_STS_PAUSED)
+				woke = true;
+		}
+		if (woke)
+			break;
+
+		dev_err(cs35l41->dev, "hibernate wake failed\n");
+		cs35l41_wait_for_pwrmgt_sts(cs35l41);
+		regmap_write(cs35l41->regmap, CS35L41_WAKESRC_CTL, 0x88);
+		cs35l41_wait_for_pwrmgt_sts(cs35l41);
+		regmap_write(cs35l41->regmap, CS35L41_WAKESRC_CTL, 0x188);
+		cs35l41_wait_for_pwrmgt_sts(cs35l41);
+		regmap_write(cs35l41->regmap, CS35L41_PWRMGT_CTL, 3);
+	}
+
+	/* Reset DSP sticky bit */
+	regmap_write(cs35l41->regmap, CS35L41_IRQ2_STATUS2,
+	     1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT);
+
+	/* Reset AP sticky bit */
+	regmap_write(cs35l41->regmap, CS35L41_IRQ1_STATUS2,
+	     1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
+
+	cs35l41->hibernate_state = CS35L41_HIBERNATE_AWAKE;
+
+	/* Invalidate cached values (the part reset them in hibernate)
+	 * and rewrite the cached control registers.  Stock drops
+	 * region 0..0x12008 here.
+	 */
+	regcache_drop_region(cs35l41->regmap, CS35L41_DEVID,
+	     CS35L41_MIXER_NGATE_CH2_CFG);
+	for (i = 0; i < CS35L41_CTRL_CACHE_SIZE; i++)
+		regmap_write(cs35l41->regmap, cs35l41_ctl_cache_regs[i],
+			   cs35l41->ctl_cache[i]);
+
+	for (retries = 1; retries <= 5; retries++) {
+		ret = cs35l41_restore(cs35l41);
+		usleep_range(4000, 5000);
+		if (!ret)
+			break;
+	}
+
+	if (cs35l41->irq > 0)
+		enable_irq(cs35l41->irq);
+
+	return ret;
+}
+
+static void cs35l41_hibernate_work(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct cs35l41_private *cs35l41 =
+		container_of(dwork, struct cs35l41_private, hibernate_work);
+
+	mutex_lock(&cs35l41->hb_lock);
+	cs35l41_enter_hibernate(cs35l41);
+	mutex_unlock(&cs35l41->hb_lock);
+}
+
+/*
+ * Hibernate DAPM event (stock cs35l41_hibernate, 0x103ec0):
+ * POST_PMD queues the delayed hibernate entry, PRE_PMU wakes
+ * the part again.  Gated on a running DSP, a non-INCOMPATIBLE
+ * hibernate state and !hibernate_force_wake, so this is a
+ * no-op in ASP mode and whenever DT does not enable hibernate.
+ */
+static int cs35l41_hibernate(struct snd_soc_dapm_widget *w,
+	     struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component =
+		snd_soc_dapm_to_component(w->dapm);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	int ret = 0;
+
+	if (!cs35l41->dsp.running ||
+	    cs35l41->hibernate_state == CS35L41_HIBERNATE_INCOMPATIBLE ||
+	    cs35l41->hibernate_force_wake)
+		return 0;
+
+	switch (event) {
+	case SND_SOC_DAPM_PRE_PMU:
+		cancel_delayed_work(&cs35l41->hibernate_work);
+		mutex_lock(&cs35l41->hb_lock);
+		ret = cs35l41_exit_hibernate(cs35l41);
+		mutex_unlock(&cs35l41->hb_lock);
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		/* Stock queues with a raw 500-jiffy delay via
+		 * queue_delayed_work_on(8, wq, work, 500); keep the
+		 * 500-tick delay, drop the _on(cpu=8) (no cpu8 here).
+		 */
+		if (cs35l41->hibernate_wq)
+			queue_delayed_work(cs35l41->hibernate_wq,
+			    &cs35l41->hibernate_work, 500);
+		break;
+	default:
+		dev_err(cs35l41->dev, "Invalid event = 0x%x\n", event);
+		ret = -EINVAL;
+	}
+
+	return ret;
+}
+
+static int cs35l41_hibernate_force_wake_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->hibernate_force_wake;
+
+	return 0;
+}
+
+/*
+ * Hibernate Force Wake (stock cs35l41_hibernate_force_wake_put,
+ * 0x1023c0): turning it on while STANDBY wakes the part now;
+ * turning it off while AWAKE (or NOT_LOADED with a running DSP)
+ * and the amp is globally disabled re-queues hibernate entry
+ * (stock raw 25-jiffy delay).  In INCOMPATIBLE state (or
+ * NOT_LOADED without a running DSP) stock leaves the flag alone.
+ */
+static int cs35l41_hibernate_force_wake_put(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	bool old = cs35l41->hibernate_force_wake;
+	bool new_val = ucontrol->value.integer.value[0] != 0;
+	unsigned int pwr_ctrl1 = 0;
+
+	regmap_read(cs35l41->regmap, CS35L41_PWR_CTRL1, &pwr_ctrl1);
+
+	if (cs35l41->hibernate_state == CS35L41_HIBERNATE_STANDBY) {
+		cs35l41->hibernate_force_wake = new_val;
+		if (new_val && new_val != old) {
+			cancel_delayed_work(&cs35l41->hibernate_work);
+			mutex_lock(&cs35l41->hb_lock);
+			cs35l41_exit_hibernate(cs35l41);
+			mutex_unlock(&cs35l41->hb_lock);
+		}
+	} else if (cs35l41->hibernate_state == CS35L41_HIBERNATE_AWAKE ||
+	    (cs35l41->hibernate_state == CS35L41_HIBERNATE_NOT_LOADED &&
+	     cs35l41->dsp.running)) {
+		cs35l41->hibernate_force_wake = new_val;
+		if (!new_val && new_val != old &&
+		    !(pwr_ctrl1 & CS35L41_GLOBAL_EN_MASK) &&
+		    cs35l41->hibernate_wq)
+			queue_delayed_work(cs35l41->hibernate_wq,
+			    &cs35l41->hibernate_work, 25);
+	}
+
+	return 0;
+}
+
+/*
+ * System suspend/resume for the I2C and SPI bus drivers (both
+ * mirror these helpers).  Stock Lenovo has no bus PM callbacks
+ * (hibernate is DAPM-driven there); these callbacks only enter/
+ * exit hibernate when hibernate is enabled (state !=
+ * INCOMPATIBLE) and the DSP is running, so they are no-ops in
+ * ASP mode and whenever DT does not set cirrus,hibernate-enable.
+ * Both are idempotent against the DAPM Hibernate widget events
+ * via the hibernate_state checks in enter/exit.
+ */
+int cs35l41_suspend(struct cs35l41_private *cs35l41)
+{
+	if (cs35l41->hibernate_state == CS35L41_HIBERNATE_INCOMPATIBLE ||
+	    !cs35l41->dsp.running)
+		return 0;
+
+	cancel_delayed_work(&cs35l41->hibernate_work);
+	mutex_lock(&cs35l41->hb_lock);
+	cs35l41_enter_hibernate(cs35l41);
+	mutex_unlock(&cs35l41->hb_lock);
+
+	return 0;
+}
+
+int cs35l41_resume(struct cs35l41_private *cs35l41)
+{
+	int ret = 0;
+
+	if (cs35l41->hibernate_state != CS35L41_HIBERNATE_STANDBY)
+		return 0;
+
+	cancel_delayed_work(&cs35l41->hibernate_work);
+	mutex_lock(&cs35l41->hb_lock);
+	ret = cs35l41_exit_hibernate(cs35l41);
+	mutex_unlock(&cs35l41->hb_lock);
+
+	return ret;
 }
 
 static int cs35l41_halo_booted_get(struct snd_kcontrol *kcontrol,
@@ -327,11 +663,13 @@ void cs35l41_reset_unregister(struct cs35l41_private *cs35l41)
 /*
  * Per-instance tail of the stock cs35l41_amp_reset() sequence:
  * wait for OTP_BOOT_DONE, sync the register cache, re-apply the
- * DSP clock/core-control steps, then at most 5 restore attempts
- * (stock attempts cs35l41_restore(); its errata/OTP/pdata body is
- * not ported here, so attempts are regcache_sync() retries, as
- * before).  Firmware is reloaded lazily on the next DSP1 power-up
- * because halo_booted was cleared for every group member.
+ * DSP clock/core-control steps, then at most 5 attempts of the
+ * full cs35l41_restore() body (errata patches, OTP unpack,
+ * platform-data re-application and cached stream/clock values;
+ * stock cs35l41_restore(), 0x102c18).  Firmware is reloaded
+ * lazily on the next DSP1 power-up because halo_booted was
+ * cleared for every group member.  Restore does not touch
+ * hibernate state or calibration staging.
  */
 static int cs35l41_amp_reset_member_restore(
 	struct cs35l41_private *cs35l41)
@@ -361,7 +699,7 @@ static int cs35l41_amp_reset_member_restore(
 			   0x3, 0x3);
 
 	for (attempt = 1; attempt <= 5; attempt++) {
-		ret = regcache_sync(cs35l41->regmap);
+		ret = cs35l41_restore(cs35l41);
 		usleep_range(4000, 5000);
 		dev_info(cs35l41->dev,
 			 "cs35l41_restore attempt %d ret %d\n",
@@ -393,7 +731,9 @@ out:
  * reset_lock -> pwr_lock.  No path takes reset_lock while
  * holding a pwr_lock (wm_halo_event()/coeff controls take
  * pwr_lock only), so this cannot deadlock against a concurrent
- * DSP power event.  Remove is also safe: it cancels
+ * DSP power event.  hb_lock is only ever taken as a leaf under
+ * pwr_lock (hibernate exit in the prepare phase below); no path
+ * takes pwr_lock while holding hb_lock.  Remove is also safe: it cancels
  * restart_work synchronously before cs35l41_reset_unregister(),
  * and never takes pwr_lock, so a member lock cannot be taken
  * on a freed instance and cancel cannot wait on a lock held
@@ -450,6 +790,20 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 		 * entry must not race wm_halo_event() for this dsp.
 		 */
 		mutex_lock(&member->dsp.pwr_lock);
+
+		/* Wake a hibernating member first (cache-only off, mailbox
+		 * wake, ctl-cache rewrite, full restore, IRQ re-enable).
+		 * This balances the IRQ disable from hibernate entry and
+		 * leaves hibernate_state at AWAKE without touching
+		 * halo_booted/dsp.running or calibration staging, which the
+		 * reset sequence below then clears/reloads consistently.
+		 * Lock order here is reset_lock -> pwr_lock -> hb_lock.
+		 */
+		if (member->hibernate_state == CS35L41_HIBERNATE_STANDBY) {
+			mutex_lock(&member->hb_lock);
+			cs35l41_exit_hibernate(member);
+			mutex_unlock(&member->hb_lock);
+		}
 
 		if (member->irq > 0)
 			disable_irq(member->irq);
@@ -885,10 +1239,13 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			   1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT,
 			   1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT);
 
-	if (regmap_read(cs35l41->regmap, CS35L41_CSPL_MBOX_STS, &sts) < 0) {
+	ret = regmap_read(cs35l41->regmap, CS35L41_CSPL_MBOX_STS, &sts);
+	if (ret < 0) {
 		dev_err(cs35l41->dev, "Failed to read %u\n",
 			CS35L41_CSPL_MBOX_STS);
 		ret = -EACCES;
+	} else {
+		cs35l41->cspl_sts_last = sts;
 	}
 
 	if (!cs35l41_is_csplmboxsts_correct(cmd,
@@ -1048,6 +1405,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 		       cs35l41_halo_booted_get, cs35l41_halo_booted_put),
 	SOC_SINGLE_EXT("AMP Reset", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_amp_reset_get, cs35l41_amp_reset_put),
+	SOC_SINGLE_EXT("Hibernate Force Wake", SND_SOC_NOPM, 0, 1, 0,
+	     cs35l41_hibernate_force_wake_get,
+	     cs35l41_hibernate_force_wake_put),
 	SOC_SINGLE_EXT("Fast Use Case Switch Enable", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_fast_switch_en_get, cs35l41_fast_switch_en_put),
 	SOC_SINGLE_EXT("Firmware Reload Tuning", SND_SOC_NOPM, 0, 1, 0,
@@ -1494,6 +1854,9 @@ static const struct snd_soc_dapm_widget cs35l41_dapm_widgets[] = {
 	SND_SOC_DAPM_OUT_DRV_E("Main AMP", CS35L41_PWR_CTRL2, 0, 0, NULL, 0,
 			       cs35l41_main_amp_event,
 			       SND_SOC_DAPM_POST_PMD | SND_SOC_DAPM_POST_PMU),
+	SND_SOC_DAPM_SUPPLY("Hibernate", SND_SOC_NOPM, 0, 0,
+	     cs35l41_hibernate,
+	     SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 
 	SND_SOC_DAPM_INPUT("VP"),
 	SND_SOC_DAPM_INPUT("VBST"),
@@ -1592,6 +1955,7 @@ static const struct snd_soc_dapm_route cs35l41_audio_map[] = {
 	{ "Main AMP", NULL, "CLASS H" },
 	{ "Main AMP", NULL, "DRE" },
 	{ "SPK", NULL, "Main AMP" },
+	{ "SPK", NULL, "Hibernate" },
 	{ "Main AMP", NULL, "ASPTX Ref" },
 	{ "ASPTX Ref", "Ref", "ASPTX1" },
 	{ "ASPTX Ref", "Ref", "ASPTX2" },
@@ -1631,13 +1995,6 @@ static int cs35l41_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 		return -EINVAL;
 	}
 
-	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
-			   CS35L41_SCLK_MSTR_MASK,
-			   slave_mode << CS35L41_SCLK_MSTR_SHIFT);
-	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
-			   CS35L41_LRCLK_MSTR_MASK,
-			   slave_mode << CS35L41_LRCLK_MSTR_SHIFT);
-
 	switch (fmt & SND_SOC_DAIFMT_FORMAT_MASK) {
 	case SND_SOC_DAIFMT_DSP_A:
 		asp_fmt = 0;
@@ -1655,10 +2012,6 @@ static int cs35l41_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 			"cs35l41_set_dai_fmt: Invalid or unsupported DAI format\n");
 		return -EINVAL;
 	}
-
-	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
-			   CS35L41_ASP_FMT_MASK,
-			   asp_fmt << CS35L41_ASP_FMT_SHIFT);
 
 	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
 	case SND_SOC_DAIFMT_NB_IF:
@@ -1682,6 +2035,27 @@ static int cs35l41_set_dai_fmt(struct snd_soc_dai *codec_dai, unsigned int fmt)
 			 "cs35l41_set_dai_fmt: Invalid DAI clock INV\n");
 		return -EINVAL;
 	}
+
+	/* Cache for cs35l41_restore() (stock caches +0x49c/+0x4a0/
+	 * +0x4a4/+0x4a8 before its hibernate gate), then skip the
+	 * register writes while hibernating.
+	 */
+	cs35l41->reset_cache.slave_mode = slave_mode;
+	cs35l41->reset_cache.asp_fmt = asp_fmt;
+	cs35l41->reset_cache.lrclk_fmt = lrclk_fmt;
+	cs35l41->reset_cache.sclk_fmt = sclk_fmt;
+
+	if (cs35l41->hibernate_state == CS35L41_HIBERNATE_STANDBY)
+		return 0;
+
+	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+	     CS35L41_ASP_FMT_MASK, asp_fmt << CS35L41_ASP_FMT_SHIFT);
+	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+	     CS35L41_SCLK_MSTR_MASK,
+	     slave_mode << CS35L41_SCLK_MSTR_SHIFT);
+	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+	     CS35L41_LRCLK_MSTR_MASK,
+	     slave_mode << CS35L41_LRCLK_MSTR_SHIFT);
 
 	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
 			   CS35L41_LRCLK_INV_MASK,
@@ -1755,6 +2129,7 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 	unsigned int rate = params_rate(params);
 	u8 asp_width, asp_wl;
 	int val = 0;
+	unsigned int sysclk;
 
 	if (cs35l41_is_speaker_in_handset(substream, dai)) {
 		dev_info(cs35l41->dev,
@@ -1764,32 +2139,47 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 		return 0;
 	}
 
-	regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL, &val);
-	dev_info(cs35l41->dev, "%s: Before 0x2c04 <= 0x%x\n", __func__, val);
+	/* Cache the stream parameters for cs35l41_restore() (stock
+	 * cs35l41_pcm_hw_params caches width/wl/fs before its
+	 * hibernate gate).  While hibernating, only the PLL clock
+	 * cache is updated via set_sysclk (which skips its writes)
+	 * and no other register is touched.
+	 */
+	asp_wl = params_width(params);
+	asp_width = params_physical_width(params);
 	for (i = 0; i < ARRAY_SIZE(cs35l41_fs_rates); i++) {
 		if (rate == cs35l41_fs_rates[i].rate)
 			break;
 	}
-	regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
-			   CS35L41_GLOBAL_FS_MASK,
-			   cs35l41_fs_rates[i].fs_cfg
-				   << CS35L41_GLOBAL_FS_SHIFT);
-
-	asp_wl = params_width(params);
-	asp_width = params_physical_width(params);
+	cs35l41->reset_cache.asp_width = asp_width;
+	cs35l41->reset_cache.asp_wl = asp_wl;
+	if (i < ARRAY_SIZE(cs35l41_fs_rates))
+		cs35l41->reset_cache.fs_cfg = cs35l41_fs_rates[i].fs_cfg;
 
 #if defined(CONFIG_MACH_XIAOMI_APOLLO) || defined(CONFIG_MACH_XIAOMI_CAS) ||   \
 	defined(CONFIG_MACH_XIAOMI_ALIOTH) ||                                  \
 	defined(CONFIG_MACH_XIAOMI_ENUMA)
-	cs35l41_component_set_sysclk(dai->component, 0, 0, 8 * rate * asp_width,
-				     0);
+	sysclk = 8 * rate * asp_width;
 #elif defined(CONFIG_MACH_XIAOMI_PSYCHE)
-	cs35l41_component_set_sysclk(dai->component, 0, 0, 4 * rate * asp_width,
-				     0);
+	sysclk = 4 * rate * asp_width;
 #else
-	cs35l41_component_set_sysclk(dai->component, 0, 0, 2 * rate * asp_width,
-				     0);
+	sysclk = 2 * rate * asp_width;
 #endif
+
+	if (cs35l41->hibernate_state == CS35L41_HIBERNATE_STANDBY) {
+		cs35l41_component_set_sysclk(dai->component, 0, 0, sysclk, 0);
+		return 0;
+	}
+
+	regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL, &val);
+	dev_info(cs35l41->dev, "%s: Before 0x2c04 <= 0x%x\n", __func__, val);
+	if (i < ARRAY_SIZE(cs35l41_fs_rates))
+		regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
+		     CS35L41_GLOBAL_FS_MASK,
+		     cs35l41_fs_rates[i].fs_cfg
+		     << CS35L41_GLOBAL_FS_SHIFT);
+
+	cs35l41_component_set_sysclk(dai->component, 0, 0, sysclk, 0);
 	regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL, &val);
 	dev_info(cs35l41->dev, "%s: After 0x2c04 <= 0x%x\n", __func__, val);
 
@@ -1918,6 +2308,17 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 		dev_err(cs35l41->dev, "Invalid CLK Config: %d, freq: %u\n",
 			cs35l41->extclk_cfg, freq);
 		return -EINVAL;
+	}
+
+	cs35l41->reset_cache.extclk_cfg = true;
+
+	/* While hibernating only the clock cache is updated (stock
+	 * component_set_sysclk gates its PLL writes the same way);
+	 * cs35l41_restore() re-applies them on wake.
+	 */
+	if (cs35l41->hibernate_state == CS35L41_HIBERNATE_STANDBY) {
+		cs35l41->extclk_freq = freq;
+		return 0;
 	}
 
 	regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
@@ -2668,6 +3069,188 @@ static const struct reg_sequence cs35l41_revb2_errata_patch[] = {
 	{ 0x00000040, 0x00003333 },
 };
 
+/*
+ * Full restore after a chip reset or hibernate exit (stock
+ * cs35l41_restore(), audio_cirrus_cs35l41.ko 0x102c18):
+ * verify the device ID, re-apply the GPIO1 IRQ configuration,
+ * the IRQ1 mask, the DSP RX5..RX8 sources, the per-revision
+ * errata patches, the OTP unpack and the DT platform data, then
+ * re-apply the RX slot assignment and every stream/clock
+ * parameter cached by hw_params/set_dai_fmt/set_sysclk.
+ * Errata/OTP/pdata failures are logged and restore continues,
+ * as in stock; only an ID failure is fatal.  This function
+ * deliberately does not touch hibernate_state, halo_booted,
+ * dsp.booted/running or calibration staging: callers own those
+ * and recovery is defined by this regcache+restore sequence.
+ * Caller must have cache-only off.
+ */
+static int cs35l41_restore(struct cs35l41_private *cs35l41)
+{
+	int ret;
+	u32 regid, reg_revid, mtl_revid, chipid_match;
+
+	ret = regmap_read(cs35l41->regmap, CS35L41_DEVID, &regid);
+	if (ret < 0) {
+		dev_err(cs35l41->dev, "cs35l41_restore: Get Device ID fail\n");
+		return -ENODEV;
+	}
+
+	ret = regmap_read(cs35l41->regmap, CS35L41_REVID, &reg_revid);
+	if (ret < 0) {
+		dev_err(cs35l41->dev, "Get Revision ID failed\n");
+		return -ENODEV;
+	}
+
+	mtl_revid = reg_revid & CS35L41_MTLREVID_MASK;
+	chipid_match = (mtl_revid % 2) ? CS35L41R_CHIP_ID : CS35L41_CHIP_ID;
+	if (regid != chipid_match) {
+		dev_err(cs35l41->dev,
+		 "CS35L41 Device ID (%X). Expected ID %X\n",
+		 regid, chipid_match);
+		return -ENODEV;
+	}
+
+	cs35l41_irq_gpio_config(cs35l41);
+
+	/* Stock restore writes the INT1 mask with the VPBR flag
+	 * masked (0x7ffcee3f); CS35L41_INT1_MASK_DEFAULT differs
+	 * only in that VPBR bit.  Keep the stock restore value.
+	 */
+	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0x7FFCEE3F);
+
+	regmap_write(cs35l41->regmap, CS35L41_DSP1_RX5_SRC,
+	     CS35L41_INPUT_SRC_VPMON);
+	regmap_write(cs35l41->regmap, CS35L41_DSP1_RX6_SRC,
+	     CS35L41_INPUT_SRC_CLASSH);
+	regmap_write(cs35l41->regmap, CS35L41_DSP1_RX7_SRC,
+	     CS35L41_INPUT_SRC_TEMPMON);
+	regmap_write(cs35l41->regmap, CS35L41_DSP1_RX8_SRC,
+	     CS35L41_INPUT_SRC_RSVD);
+
+	switch (reg_revid) {
+	case CS35L41_REVID_A0:
+		ret = regmap_multi_reg_write(cs35l41->regmap,
+		    cs35l41_reva0_errata_patch,
+		    ARRAY_SIZE(cs35l41_reva0_errata_patch));
+		if (ret < 0)
+			dev_err(cs35l41->dev,
+			 "Failed to apply A0 errata patch %d\n", ret);
+		break;
+	case CS35L41_REVID_B0:
+		ret = regmap_multi_reg_write(cs35l41->regmap,
+		    cs35l41_revb0_errata_patch,
+		    ARRAY_SIZE(cs35l41_revb0_errata_patch));
+		if (ret < 0)
+			dev_err(cs35l41->dev,
+			 "Failed to apply B0 errata patch %d\n", ret);
+		break;
+	case CS35L41_REVID_B2:
+		ret = regmap_multi_reg_write(cs35l41->regmap,
+		    cs35l41_revb2_errata_patch,
+		    ARRAY_SIZE(cs35l41_revb2_errata_patch));
+		if (ret < 0)
+			dev_err(cs35l41->dev,
+			 "Failed to apply B2 errata patch %d\n", ret);
+		break;
+	}
+
+	ret = cs35l41_otp_unpack(cs35l41);
+	if (ret < 0)
+		dev_warn(cs35l41->dev,
+		  "cs35l41_restore: OTP unpack failed: %d\n", ret);
+
+	ret = cs35l41_set_pdata(cs35l41);
+	if (ret)
+		dev_warn(cs35l41->dev,
+		  "cs35l41_restore: set_pdata failed: %d\n", ret);
+
+	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT,
+	     CS35L41_ASP_RX1_SLOT_MASK,
+	     ((cs35l41->pdata.right_channel) ? 1 : 0)
+	     << CS35L41_ASP_RX1_SLOT_SHIFT);
+	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT,
+	     CS35L41_ASP_RX2_SLOT_MASK,
+	     ((cs35l41->pdata.right_channel) ? 0 : 1)
+	     << CS35L41_ASP_RX2_SLOT_SHIFT);
+
+	if (cs35l41->reset_cache.extclk_cfg) {
+		if (cs35l41->clksrc == CS35L41_PLLSRC_SCLK)
+			regmap_update_bits(cs35l41->regmap, CS35L41_SP_RATE_CTRL,
+			   0x3F, cs35l41->extclk_cfg);
+
+		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+		    CS35L41_PLL_OPENLOOP_MASK,
+		    1 << CS35L41_PLL_OPENLOOP_SHIFT);
+		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+		    CS35L41_REFCLK_FREQ_MASK,
+		    cs35l41->extclk_cfg << CS35L41_REFCLK_FREQ_SHIFT);
+		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+		    CS35L41_PLL_CLK_EN_MASK, 0);
+		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+		    CS35L41_PLL_CLK_SEL_MASK, cs35l41->clksrc);
+		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+		    CS35L41_PLL_OPENLOOP_MASK, 0);
+		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+		    CS35L41_PLL_CLK_EN_MASK,
+		    1 << CS35L41_PLL_CLK_EN_SHIFT);
+	}
+
+	if (cs35l41->reset_cache.asp_width >= 0) {
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+		    CS35L41_ASP_WIDTH_RX_MASK,
+		    cs35l41->reset_cache.asp_width
+		    << CS35L41_ASP_WIDTH_RX_SHIFT);
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+		    CS35L41_ASP_WIDTH_TX_MASK,
+		    cs35l41->reset_cache.asp_width
+		    << CS35L41_ASP_WIDTH_TX_SHIFT);
+	}
+
+	if (cs35l41->reset_cache.asp_wl >= 0) {
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_RX_WL,
+		    CS35L41_ASP_RX_WL_MASK,
+		    cs35l41->reset_cache.asp_wl << CS35L41_ASP_RX_WL_SHIFT);
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_TX_WL,
+		    CS35L41_ASP_TX_WL_MASK,
+		    cs35l41->reset_cache.asp_wl << CS35L41_ASP_TX_WL_SHIFT);
+	}
+
+	if (cs35l41->reset_cache.asp_fmt >= 0)
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+		    CS35L41_ASP_FMT_MASK,
+		    cs35l41->reset_cache.asp_fmt << CS35L41_ASP_FMT_SHIFT);
+
+	if (cs35l41->reset_cache.lrclk_fmt >= 0)
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+		    CS35L41_LRCLK_INV_MASK,
+		    cs35l41->reset_cache.lrclk_fmt
+		    << CS35L41_LRCLK_INV_SHIFT);
+
+	if (cs35l41->reset_cache.sclk_fmt >= 0)
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+		    CS35L41_SCLK_INV_MASK,
+		    cs35l41->reset_cache.sclk_fmt
+		    << CS35L41_SCLK_INV_SHIFT);
+
+	if (cs35l41->reset_cache.slave_mode >= 0) {
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+		    CS35L41_SCLK_MSTR_MASK,
+		    cs35l41->reset_cache.slave_mode
+		    << CS35L41_SCLK_MSTR_SHIFT);
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
+		    CS35L41_LRCLK_MSTR_MASK,
+		    cs35l41->reset_cache.slave_mode
+		    << CS35L41_LRCLK_MSTR_SHIFT);
+	}
+
+	if (cs35l41->reset_cache.fs_cfg >= 0)
+		regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
+		    CS35L41_GLOBAL_FS_MASK,
+		    cs35l41->reset_cache.fs_cfg << CS35L41_GLOBAL_FS_SHIFT);
+
+	return 0;
+}
+
 static int cs35l41_dsp_init(struct cs35l41_private *cs35l41)
 {
 	struct wm_adsp *dsp;
@@ -2757,6 +3340,24 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	cs35l41->fast_switch_file_idx = 0;
 	cs35l41->reload_tuning = false;
 	INIT_WORK(&cs35l41->restart_work, cs35l41_restart_work);
+	mutex_init(&cs35l41->hb_lock);
+	INIT_DELAYED_WORK(&cs35l41->hibernate_work,
+	      cs35l41_hibernate_work);
+	cs35l41->hibernate_state = CS35L41_HIBERNATE_INCOMPATIBLE;
+	cs35l41->hibernate_force_wake = false;
+	cs35l41->cspl_sts_last = -1;
+	/* -1 sentinels for the restore() guards (stock inits these
+	 * to -1 for B2; unify for all revisions so restore() never
+	 * programs an unset cached field).
+	 */
+	cs35l41->reset_cache.extclk_cfg = false;
+	cs35l41->reset_cache.asp_width = -1;
+	cs35l41->reset_cache.asp_wl = -1;
+	cs35l41->reset_cache.asp_fmt = -1;
+	cs35l41->reset_cache.lrclk_fmt = -1;
+	cs35l41->reset_cache.sclk_fmt = -1;
+	cs35l41->reset_cache.slave_mode = -1;
+	cs35l41->reset_cache.fs_cfg = -1;
 
 	for (i = 0; i < ARRAY_SIZE(cs35l41_supplies); i++)
 		cs35l41->supplies[i].supply = cs35l41_supplies[i];
@@ -2877,6 +3478,7 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 
 	switch (reg_revid) {
 	case CS35L41_REVID_A0:
+		cs35l41->hibernate_state = CS35L41_HIBERNATE_INCOMPATIBLE;
 		ret = regmap_multi_reg_write(
 			cs35l41->regmap, cs35l41_reva0_errata_patch,
 			ARRAY_SIZE(cs35l41_reva0_errata_patch));
@@ -2887,6 +3489,7 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 		}
 		break;
 	case CS35L41_REVID_B0:
+		cs35l41->hibernate_state = CS35L41_HIBERNATE_INCOMPATIBLE;
 		ret = regmap_multi_reg_write(
 			cs35l41->regmap, cs35l41_revb0_errata_patch,
 			ARRAY_SIZE(cs35l41_revb0_errata_patch));
@@ -2905,6 +3508,12 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 				"Failed to apply B2 errata patch %d\n", ret);
 			goto err;
 		}
+		/* Stock: only B2 can hibernate, and only with the DT
+		 * property (probe 0x1003a0: state = enable ? 2 : 3).
+		 */
+		cs35l41->hibernate_state = cs35l41->pdata.hibernate_enable ?
+			CS35L41_HIBERNATE_NOT_LOADED :
+			CS35L41_HIBERNATE_INCOMPATIBLE;
 		break;
 	}
 
@@ -2944,6 +3553,19 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 #endif
 	//external clock frequency initialize
 	cs35l41->extclk_freq = 0;
+
+	cs35l41->hibernate_wq = alloc_workqueue("cs35l41",
+	    WQ_UNBOUND | WQ_FREEZABLE, 1);
+	if (!cs35l41->hibernate_wq) {
+		dev_err(cs35l41->dev,
+		 "Failed to allocate hibernate workqueue; hibernate disabled\n");
+		cs35l41->hibernate_state = CS35L41_HIBERNATE_INCOMPATIBLE;
+	}
+
+	dev_info(cs35l41->dev,
+	 "hibernate_state=%d (DT enable=%d, rev=%02X)\n",
+	 cs35l41->hibernate_state, cs35l41->pdata.hibernate_enable,
+	 reg_revid);
 
 	dev_info(cs35l41->dev, "Cirrus Logic CS35L41 (%x), Revision: %02X\n",
 		 regid, reg_revid);

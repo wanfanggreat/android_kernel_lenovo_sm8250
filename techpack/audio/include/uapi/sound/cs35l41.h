@@ -13,6 +13,8 @@
 
 #include <linux/workqueue.h>
 
+#define CS35L41_CTRL_CACHE_SIZE 14
+
 struct classh_cfg {
 	bool classh_bst_override;
 	bool classh_algo_enable;
@@ -76,6 +78,30 @@ struct cs35l41_private {
 	bool swire_mode;
 	bool halo_booted;
 	bool pcm_source_dsp;
+	/* Hibernate state (stock hibernate_work/exit_hibernate). */
+	int hibernate_state;
+	bool hibernate_force_wake;
+	struct delayed_work hibernate_work;
+	struct workqueue_struct *hibernate_wq;
+	struct mutex hb_lock;
+	unsigned int ctl_cache[CS35L41_CTRL_CACHE_SIZE];
+	/* Last CSPL mailbox status read (0..3, -1 = unknown). */
+	int cspl_sts_last;
+	/*
+	 * Stream/clock parameters cached by hw_params/set_dai_fmt/
+	 * set_sysclk so cs35l41_restore() can re-apply them after a
+	 * reset or hibernate exit (stock reset_cache).  -1 = unset.
+	 */
+	struct {
+		bool extclk_cfg;
+		int asp_width;
+		int asp_wl;
+		int asp_fmt;
+		int lrclk_fmt;
+		int sclk_fmt;
+		int slave_mode;
+		int fs_cfg;
+	} reset_cache;
 	struct work_struct restart_work;
 	bool bus_spi;
 	bool fast_switch_en;

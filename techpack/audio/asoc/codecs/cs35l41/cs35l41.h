@@ -45,6 +45,10 @@
 #define CS35L41_PROTECT_REL_ERR_IGN 0x00002034
 #define CS35L41_GPIO_PAD_CONTROL 0x0000242C
 #define CS35L41_JTAG_CONTROL 0x00002438
+#define CS35L41_PWRMGT_CTL 0x00002900
+#define CS35L41_WAKESRC_CTL 0x00002904
+#define CS35L41_PWRMGT_STS 0x00002908
+#define CS35L41_WR_PEND_STS_MASK 0x02
 #define CS35L41_PLL_CLK_CTRL 0x00002C04
 #define CS35L41_DSP_CLK_CTRL 0x00002C08
 #define CS35L41_GLOBAL_CLK_CTRL 0x00002C0C
@@ -762,6 +766,7 @@ enum cs35l41_cspl_mboxstate {
 	CSPL_MBOX_STS_RUNNING = 0,
 	CSPL_MBOX_STS_PAUSED = 1,
 	CSPL_MBOX_STS_RDY_FOR_REINIT = 2,
+	CSPL_MBOX_STS_HIBERNATE = 3,
 };
 
 enum cs35l41_cspl_mboxcmd {
@@ -770,6 +775,8 @@ enum cs35l41_cspl_mboxcmd {
 	CSPL_MBOX_CMD_RESUME = 2,
 	CSPL_MBOX_CMD_REINIT = 3,
 	CSPL_MBOX_CMD_STOP_PRE_REINIT = 4,
+	CSPL_MBOX_CMD_HIBERNATE = 5,
+	CSPL_MBOX_CMD_OUT_OF_HIBERNATE = 6,
 	CSPL_MBOX_CMD_UNKNOWN_CMD = -1,
 	CSPL_MBOX_CMD_INVALID_SEQUENCE = -2,
 };
@@ -788,5 +795,25 @@ enum cs35l41_cspl_st {
 	CSPL_ST_REINITING = 3,
 	CSPL_ST_DIAGNOSING = 6,
 };
+
+/*
+ * Hibernate state, mirroring stock cs35l41_hibernate_state
+ * (audio_cirrus_cs35l41.ko probe/dsp_power_ev/hibernate_work):
+ * AWAKE = running normally, STANDBY = hibernated (cache-only),
+ * NOT_LOADED = hibernate-capable but DSP power is down,
+ * INCOMPATIBLE = hibernate disabled (no DT enable, non-B2 chip,
+ * or workqueue unavailable).  Only B2 + cirrus,hibernate-enable
+ * leaves INCOMPATIBLE, as in stock probe.
+ */
+enum cs35l41_hibernate_state {
+	CS35L41_HIBERNATE_AWAKE = 0,
+	CS35L41_HIBERNATE_STANDBY = 1,
+	CS35L41_HIBERNATE_NOT_LOADED = 2,
+	CS35L41_HIBERNATE_INCOMPATIBLE = 3,
+};
+
+struct cs35l41_private;
+int cs35l41_suspend(struct cs35l41_private *cs35l41);
+int cs35l41_resume(struct cs35l41_private *cs35l41);
 
 #endif /*__CS35L41_H__*/
