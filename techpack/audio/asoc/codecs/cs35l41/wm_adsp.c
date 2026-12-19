@@ -779,8 +779,6 @@ static const char *wm_adsp_mem_region_name(unsigned int type)
 }
 static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w);
 static int wm_adsp_k_ctl_put(struct wm_adsp *dsp, const char *name, int value);
-static int wm_adsp_k_ctl_get(struct wm_adsp *dsp, const char *name);
-
 #ifdef CONFIG_DEBUG_FS
 static void wm_adsp_debugfs_save_wmfwname(struct wm_adsp *dsp, const char *s)
 {
@@ -4311,24 +4309,6 @@ static int wm_coeff_k_put(struct snd_kcontrol *kctl,
 
 	return ret;
 }
-static int wm_coeff_k_get(struct snd_kcontrol *kctl,
-			  struct snd_ctl_elem_value *ucontrol)
-{
-	struct soc_bytes_ext *bytes_ext =
-		(struct soc_bytes_ext *)kctl->private_value;
-	struct wm_coeff_ctl *ctl = bytes_ext_to_ctl(bytes_ext);
-	char *p = ucontrol->value.bytes.data;
-	int ret = 0;
-
-	if (ctl->flags & WMFW_CTL_FLAG_VOLATILE) {
-		ret = wm_coeff_read_control(ctl, p, ctl->len);
-	} else {
-		ret = wm_coeff_read_control(ctl, ctl->cache, ctl->len);
-		memcpy(p, ctl->cache, ctl->len);
-	}
-
-	return ret;
-}
 static int wm_adsp_k_ctl_put(struct wm_adsp *dsp, const char *name, int value)
 {
 	struct snd_kcontrol *kctl = NULL;
@@ -4346,30 +4326,6 @@ static int wm_adsp_k_ctl_put(struct wm_adsp *dsp, const char *name, int value)
 	memcpy((char *)ucontrol.value.bytes.data, (char *)&value,
 	       sizeof(value));
 	wm_coeff_k_put(kctl, &ucontrol);
-
-	return 0;
-}
-
-static int wm_adsp_k_ctl_get(struct wm_adsp *dsp, const char *name)
-{
-	struct snd_kcontrol *kctl = NULL;
-	struct snd_ctl_elem_value ucontrol;
-	struct snd_soc_card *card = dsp->component->card;
-
-	int value = 0;
-
-	kctl = snd_soc_card_get_kcontrol(card, name);
-	if (kctl == NULL) {
-		adsp_warn(dsp, "%s: %s isn't found\n", __func__, name);
-		return -1;
-	}
-
-	wm_coeff_k_get(kctl, &ucontrol);
-	memcpy((char *)&value, (char *)ucontrol.value.bytes.data,
-	       sizeof(value));
-	value = be32_to_cpu(value);
-
-	adsp_dbg(dsp, "%s: %s:0x%x\n", __func__, kctl->id.name, value);
 
 	return 0;
 }
