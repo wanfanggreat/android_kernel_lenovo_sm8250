@@ -966,7 +966,14 @@ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
 	if (ucontrol->value.enumerated.item[0] == dsp[e->shift_l].fw)
 		return 0;
 
-	if (ucontrol->value.enumerated.item[0] >= WM_ADSP_NUM_FW)
+	/* Bound by this instance's firmware list, not the global
+	 * table size: DT platforms have num_firmwares entries
+	 * (e.g. protection/calibration) backing dsp->firmwares[],
+	 * while the static fallback sets num_firmwares to
+	 * ARRAY_SIZE(wm_adsp_fw), preserving the old bound there.
+	 */
+	if (ucontrol->value.enumerated.item[0] >=
+	    dsp[e->shift_l].num_firmwares)
 		return -EINVAL;
 
 	mutex_lock(&dsp[e->shift_l].pwr_lock);
@@ -4493,8 +4500,15 @@ int wm_adsp2_component_probe(struct wm_adsp *dsp,
 	snd_soc_add_component_controls(component, wm_adsp_cal_controls,
 				       ARRAY_SIZE(wm_adsp_cal_controls));
 
-	return snd_soc_add_component_controls(
-		component, &wm_adsp_fw_controls[dsp->num - 1], 1);
+	/* Register this instance's fw_ctrl, not the global template:
+	 * wm_adsp_of_parse_firmware() copies the template into
+	 * dsp->fw_ctrl and repoints private_value at dsp->fw_enum
+	 * (DT names/items); the static fallback in wm_halo_init()
+	 * etc. likewise leaves a valid per-instance fw_ctrl whose
+	 * enum is the static one.  Registering the global entry
+	 * directly exposes the static texts/items on DT platforms.
+	 */
+	return snd_soc_add_component_controls(component, &dsp->fw_ctrl, 1);
 }
 EXPORT_SYMBOL_GPL(wm_adsp2_component_probe);
 
