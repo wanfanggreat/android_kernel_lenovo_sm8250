@@ -1817,6 +1817,26 @@ static void wm_adsp_free_ctl_blk(struct wm_coeff_ctl *ctl)
 	kfree(ctl);
 }
 
+/*
+ * Firmware name for control naming: prefer the DT-provided enum text
+ * (e.g. "protection"/"calibration" from wm_adsp_of_parse_firmware,
+ * whose index is what dsp->fw holds on this platform) and fall back
+ * to the static wm_adsp_fw_text[] table.  Using the static table
+ * unconditionally named DT-loaded controls e.g. "MBC/VSS" for
+ * protection firmware, which broke both wm_adsp_ctl_fixup_base()
+ * (pointer comparison against fw_enum.texts) and any HAL looking
+ * for "SPKn DSP1X protection cd <ctl>".
+ */
+static const char *wm_adsp_get_fw_name(struct wm_adsp *dsp)
+{
+	if (dsp->fw_enum.texts && dsp->fw >= 0 &&
+	    dsp->fw < dsp->fw_enum.items)
+		return dsp->fw_enum.texts[dsp->fw];
+	if (dsp->fw >= 0 && dsp->fw < WM_ADSP_NUM_FW)
+		return wm_adsp_fw_text[dsp->fw];
+	return "Unknown";
+}
+
 static int wm_adsp_create_control(struct wm_adsp *dsp,
 				  const struct wm_adsp_alg_region *alg_region,
 				  unsigned int offset, unsigned int len,
@@ -1844,7 +1864,7 @@ static int wm_adsp_create_control(struct wm_adsp *dsp,
 	default:
 		ret = snprintf(name, SNDRV_CTL_ELEM_ID_NAME_MAXLEN,
 			       "DSP%d%c %.12s %x", dsp->num, *region_name,
-			       wm_adsp_fw_text[dsp->fw], alg_region->alg);
+			       wm_adsp_get_fw_name(dsp), alg_region->alg);
 		break;
 	}
 	/* Truncate the subname from the start if it is too long */
@@ -1874,7 +1894,7 @@ static int wm_adsp_create_control(struct wm_adsp *dsp,
 	ctl = kzalloc(sizeof(*ctl), GFP_KERNEL);
 	if (!ctl)
 		return -ENOMEM;
-	ctl->fw_name = wm_adsp_fw_text[dsp->fw];
+	ctl->fw_name = wm_adsp_get_fw_name(dsp);
 	ctl->alg_region = *alg_region;
 	ctl->name = kmemdup(name, strlen(name) + 1, GFP_KERNEL);
 	if (!ctl->name) {
@@ -4354,107 +4374,84 @@ static int wm_adsp_k_ctl_get(struct wm_adsp *dsp, const char *name)
 	return 0;
 }
 
+/*
+ * Write speaker calibration values into the running firmware.
+ *
+ * Firmware selection is by actual firmware name (DT enum text, e.g.
+ * "protection"/"calibration", or the static table name), not by the
+ * old enum indices 9/10/11 which never match when DT firmware
+ * overrides are in use (dsp->fw is then 0/1).  Controls are addressed
+ * by subname via wm_adsp_write_ctl()/wm_adsp_read_ctl(), matching how
+ * wm_adsp_create_control() generates the dynamic kcontrols, instead
+ * of the hardcoded "RCV DSP1X Protection cd ..." kcontrol names that
+ * do not exist on this platform (component prefixes are SPK1..4).
+ * Values are the existing defaults from wm_halo_init()
+ * (cal_z/cal_status/cal_chksum/ambient); no protection thresholds,
+ * gains or boost voltages are changed here.  The Xiaomi-only
+ * ultrasonic/LRCLK-delay blocks of the old implementation are
+ * dropped (not defined on this platform).
+ */
 static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 {
 	struct snd_soc_component *component =
 		snd_soc_dapm_to_component(w->dapm);
 	struct wm_adsp *dsps = snd_soc_component_get_drvdata(component);
 	struct wm_adsp *dsp = &dsps[w->shift];
+	const char *fw_name = wm_adsp_get_fw_name(dsp);
+	__be32 val;
+	__be32 readback;
+	int ret;
 
-	switch (dsp->fw) {
-	case WM_ADSP_FW_CALIB:
-		adsp_warn(dsp, "Set ambient %d, only for Z Diagnostic\n",
-			  dsp->ambient);
-		if (dsp->component->name_prefix)
-			wm_adsp_k_ctl_put(dsp,
-					  "RCV DSP1X Diag Z cd CAL_AMBIENT",
-					  dsp->ambient);
-		else
-			wm_adsp_k_ctl_put(dsp, "DSP1X Diag Z cd CAL_AMBIENT",
-					  dsp->ambient);
-		break;
-	case WM_ADSP_FW_DIAG:
+	adsp_info(dsp, "Applying calibration for fw '%s' (fw=%d)\n",
+		  fw_name, dsp->fw);
+
+	if (!strcmp(fw_name, "protection") || !strcmp(fw_name, "Protection") ||
+	    dsp->fw == WM_ADSP_FW_SPK_PROT) {
+		val = cpu_to_be32(dsp->cal_z);
+		ret = wm_adsp_write_ctl(dsp, "CAL_R", &val, sizeof(val));
+		if (ret)
+			adsp_warn(dsp, "CAL_R write failed: %d\n", ret);
+
+		val = cpu_to_be32(dsp->cal_status);
+		ret = wm_adsp_write_ctl(dsp, "CAL_STATUS", &val, sizeof(val));
+		if (ret)
+			adsp_warn(dsp, "CAL_STATUS write failed: %d\n", ret);
+
+		val = cpu_to_be32(dsp->cal_chksum);
+		ret = wm_adsp_write_ctl(dsp, "CAL_CHECKSUM", &val,
+					sizeof(val));
+		if (ret)
+			adsp_warn(dsp, "CAL_CHECKSUM write failed: %d\n", ret);
+
+		/* DC_OFFSET_HOLD_TIME (alg 0x400a4), hold time = 0x96 */
+		val = cpu_to_be32(150);
+		ret = wm_adsp_write_ctl(dsp, "DC_OFFSET_HOLD_TIME", &val,
+					sizeof(val));
+		if (ret)
+			adsp_warn(dsp,
+				  "DC_OFFSET_HOLD_TIME write failed: %d\n",
+				  ret);
+
+		ret = wm_adsp_read_ctl(dsp, "CAL_R", &readback,
+				       sizeof(readback));
+		if (!ret)
+			adsp_dbg(dsp, "CAL_R readback: 0x%x\n",
+				 be32_to_cpu(readback));
+	} else if (!strcmp(fw_name, "calibration") ||
+		   !strcmp(fw_name, "diag") || !strcmp(fw_name, "Diag") ||
+		   !strcmp(fw_name, "Diag Z") ||
+		   dsp->fw == WM_ADSP_FW_CALIB ||
+		   dsp->fw == WM_ADSP_FW_DIAG) {
 		adsp_warn(dsp, "Set ambient %d, only for Diagnostic\n",
 			  dsp->ambient);
-		if (dsp->component->name_prefix)
-			wm_adsp_k_ctl_put(dsp, "RCV DSP1X Diag cd CAL_AMBIENT",
-					  dsp->ambient);
-		else
-			wm_adsp_k_ctl_put(dsp, "DSP1X Diag cd CAL_AMBIENT",
-					  dsp->ambient);
-		break;
-	case WM_ADSP_FW_SPK_PROT:
-		if (dsp->component->name_prefix) {
-			wm_adsp_k_ctl_put(dsp, "RCV DSP1X Protection cd CAL_R",
-					  dsp->cal_z);
-			wm_adsp_k_ctl_put(dsp,
-					  "RCV DSP1X Protection cd CAL_STATUS",
-					  dsp->cal_status);
-			wm_adsp_k_ctl_put(
-				dsp, "RCV DSP1X Protection cd CAL_CHECKSUM",
-				dsp->cal_chksum);
-			//hold time = 0x96
-#ifndef CONFIG_MACH_XIAOMI_PSYCHE
-			wm_adsp_k_ctl_put(
-				dsp,
-				"RCV DSP1X Protection 400a4 OFFSET_HOLD_TIME",
-				150);
-#endif
-			wm_adsp_k_ctl_get(dsp, "RCV DSP1X Protection cd CAL_R");
-			wm_adsp_k_ctl_get(dsp,
-					  "RCV DSP1X Protection cd CAL_STATUS");
-			wm_adsp_k_ctl_get(
-				dsp, "RCV DSP1X Protection cd CAL_CHECKSUM");
-			//for ultrasonic
-#if defined(CONFIG_MACH_XIAOMI_APOLLO) || defined(CONFIG_MACH_XIAOMI_CAS) ||   \
-	defined(CONFIG_MACH_XIAOMI_ALIOTH) ||                                  \
-	defined(CONFIG_MACH_XIAOMI_PSYCHE)
-			wm_adsp_k_ctl_put(
-				dsp,
-				"RCV DSP1X Protection 400a4 E_FULL_US_BYPASS",
-				1);
-			wm_adsp_k_ctl_get(
-				dsp,
-				"RCV DSP1X Protection 400a4 E_FULL_US_BYPASS");
-#endif
-
-#ifdef CONFIG_MACH_XIAOMI_PSYCHE
-			//for lrclk delay
-			wm_adsp_k_ctl_put(
-				dsp,
-				"RCV DSP1X Protection 400a4 MAX_LRCLK_DELAY",
-				0x20);
-#endif
-		} else {
-			wm_adsp_k_ctl_put(dsp, "DSP1X Protection cd CAL_R",
-					  dsp->cal_z);
-			wm_adsp_k_ctl_put(dsp, "DSP1X Protection cd CAL_STATUS",
-					  dsp->cal_status);
-			wm_adsp_k_ctl_put(dsp,
-					  "DSP1X Protection cd CAL_CHECKSUM",
-					  dsp->cal_chksum);
-#ifdef CONFIG_MACH_XIAOMI_PSYCHE
-			//for lrclk delay
-			wm_adsp_k_ctl_put(
-				dsp, "DSP1X Protection 400a4 MAX_LRCLK_DELAY",
-				0x20);
-			//hold time = 0x96
-			//wm_adsp_k_ctl_put(dsp, "DSP1X Protection 400a4 OFFSET_HOLD_TIME", 150);
-#else
-			wm_adsp_k_ctl_put(
-				dsp, "DSP1X Protection 400a4 OFFSET_HOLD_TIME",
-				150);
-#endif
-			wm_adsp_k_ctl_get(dsp, "DSP1X Protection cd CAL_R");
-			wm_adsp_k_ctl_get(dsp,
-					  "DSP1X Protection cd CAL_STATUS");
-			wm_adsp_k_ctl_get(dsp,
-					  "DSP1X Protection cd CAL_CHECKSUM");
-		}
-		break;
-	default:
-		adsp_warn(dsp, "Do thing'\n");
-		break;
+		val = cpu_to_be32(dsp->ambient);
+		ret = wm_adsp_write_ctl(dsp, "CAL_AMBIENT", &val, sizeof(val));
+		if (ret)
+			adsp_warn(dsp, "CAL_AMBIENT write failed: %d\n", ret);
+	} else {
+		adsp_warn(dsp,
+			  "Unknown firmware '%s' (fw=%d), skipping calibration\n",
+			  fw_name, dsp->fw);
 	}
 
 	return 0;
