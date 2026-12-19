@@ -2104,17 +2104,19 @@ static int cs35l41_boost_config(struct cs35l41_private *cs35l41, int boost_ind,
 	return 0;
 }
 
-static int cs35l41_component_probe(struct snd_soc_component *component)
+/*
+ * Apply DT platform data to the chip: boost configuration plus the
+ * optional ASP format, noise-gate and Class-H settings.  Extracted
+ * from cs35l41_component_probe() so cs35l41_restore() can re-apply
+ * exactly the same settings after a reset/hibernate exit (stock
+ * cs35l41_set_pdata(), audio_cirrus_cs35l41.ko 0x1030c0).  Returns
+ * the boost-configuration error, as component_probe did inline;
+ * restore() logs and continues, mirroring stock's void return.
+ */
+static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 {
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	struct snd_soc_dapm_context *dapm =
-		snd_soc_component_get_dapm(component);
 	struct classh_cfg *classh = &cs35l41->pdata.classh_config;
-	struct snd_kcontrol_new *kcontrol;
 	int ret;
-
-	component->regmap = cs35l41->regmap;
 
 	/* Set Platform Data */
 	/* Required */
@@ -2246,6 +2248,24 @@ static int cs35l41_component_probe(struct snd_soc_component *component)
 				   CS35L41_PLL_FORCE_EN_MASK,
 				   1 << CS35L41_PLL_FORCE_EN_SHIFT);
 	}
+
+	return 0;
+}
+
+static int cs35l41_component_probe(struct snd_soc_component *component)
+{
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	struct snd_soc_dapm_context *dapm =
+		snd_soc_component_get_dapm(component);
+	struct snd_kcontrol_new *kcontrol;
+	int ret;
+
+	component->regmap = cs35l41->regmap;
+
+	ret = cs35l41_set_pdata(cs35l41);
+	if (ret)
+		return ret;
 
 	wm_adsp2_component_probe(&cs35l41->dsp, component);
 	if (cs35l41->pdata.right_channel) {
