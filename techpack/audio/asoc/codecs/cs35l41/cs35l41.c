@@ -1130,6 +1130,79 @@ static const DECLARE_TLV_DB_RANGE(dig_vol_tlv, 0, 0,
 				  913, TLV_DB_MINMAX_ITEM(-10200, 1200));
 static DECLARE_TLV_DB_SCALE(amp_gain_tlv, 0, 1, 1);
 
+/*
+ * VPBR (voltage brownout) controls, stock cs35l41_aud_controls.
+ *
+ * Evidence: stock audio_cirrus_cs35l41.ko exports the vpbr_*
+ * soc_enum objects (globals/data.tsv: vpbr_rel_rate 0x106a98,
+ * vpbr_wait 0x106b00, vpbr_atk_rate 0x106b68, vpbr_atk_vol
+ * 0x106bd0, vpbr_thld1 0x106c38, vpbr_enable 0x106ca0, in this
+ * declaration order) and the cs35l41_vpbr_*_text arrays whose
+ * string contents/counts (globals/strings.tsv, data.tsv pointer
+ * tables) are exactly the lists below, in stock mixer_paths.xml
+ * control order (Release, Wait, Attack Rate, Attack Volume,
+ * Max Attenuation, Threshold 1, Enable with defaults 5ms/10ms/
+ * 2.5us/0.5dB/5/3.399/Enabled).  The numeric soc_enum fields are
+ * not exported by the decompile artifacts; the shifts below are
+ * taken from the same-generation Cirrus driver source whose
+ * vpbr_* declaration order, text arrays and aud_controls order
+ * match the stock symbols/strings exactly, and cross-check
+ * against tree evidence: the fields pack VPBR_CFG without
+ * overlap (0/8/12/16/19/21), probe VPBR_CFG=0x0200530E then
+ * decodes to attack-rate/wait/release index 0 (the mixer
+ * defaults), and VPBR Enable on PWR_CTRL3 bit12 matches the
+ * probe regmap_update_bits(PWR_CTRL3, 0x1000, 0x1000) brownout
+ * init already in this tree.  Verify by VPBR_CFG readback on
+ * the next real-device DSP test (see commit message).
+ *
+ * Note: mixer_paths.xml already carries these seven initial
+ * controls per amp; they were silently skipped while the
+ * controls were missing.  Adding them makes audio_route_init
+ * apply the stock Lenovo defaults at boot (threshold index 21
+ * = 3.399, max attenuation 5, attack volume index 3 = 0.5dB);
+ * the probe VPBR_CFG write remains as the base value for bits
+ * no control owns (e.g. bit25).  No gain/boost values beyond
+ * these stock mixer fields are changed.
+ */
+static const char *const cs35l41_vpbr_rel_rate_text[] = {
+	"5ms", "10ms", "25ms", "50ms", "100ms", "250ms", "500ms", "1000ms"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_rel_rate, CS35L41_VPBR_CFG,
+	     CS35L41_VPBR_REL_RATE_SHIFT, cs35l41_vpbr_rel_rate_text);
+
+static const char *const cs35l41_vpbr_wait_text[] = {
+	"10ms", "100ms", "250ms", "500ms"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_wait, CS35L41_VPBR_CFG,
+	     CS35L41_VPBR_WAIT_SHIFT, cs35l41_vpbr_wait_text);
+
+static const char *const cs35l41_vpbr_atk_rate_text[] = {
+	"2.5us", "5us", "10us", "25us", "50us", "100us", "250us", "500us"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_atk_rate, CS35L41_VPBR_CFG,
+	     CS35L41_VPBR_ATK_RATE_SHIFT, cs35l41_vpbr_atk_rate_text);
+
+static const char *const cs35l41_vpbr_atk_vol_text[] = {
+	"0.0625dB", "0.125dB", "0.25dB", "0.5dB",
+	"0.75dB", "1dB", "1.25dB", "1.5dB"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_atk_vol, CS35L41_VPBR_CFG,
+	     CS35L41_VPBR_ATK_VOL_SHIFT, cs35l41_vpbr_atk_vol_text);
+
+static const char *const cs35l41_vpbr_thld1_text[] = {
+	"2.402", "2.449", "2.497", "2.544", "2.592", "2.639", "2.687", "2.734",
+	"2.782", "2.829", "2.877", "2.924", "2.972", "3.019", "3.067", "3.114",
+	"3.162", "3.209", "3.257", "3.304", "3.352", "3.399", "3.447", "3.494",
+	"3.542", "3.589", "3.637", "3.684", "3.732", "3.779", "3.827", "3.874"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_thld1, CS35L41_VPBR_CFG,
+	     CS35L41_VPBR_THLD1_SHIFT, cs35l41_vpbr_thld1_text);
+
+static const char *const cs35l41_vpbr_en_text[] = {"Disabled", "Enabled"};
+
+static SOC_ENUM_SINGLE_DECL(vpbr_enable, CS35L41_PWR_CTRL3,
+	     CS35L41_VPBR_EN_SHIFT, cs35l41_vpbr_en_text);
+
 static const struct snd_kcontrol_new dre_ctrl =
 	SOC_DAPM_SINGLE("DRE Switch", CS35L41_PWR_CTRL3, 20, 1, 0);
 
@@ -1394,6 +1467,14 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			 7, 0),
 	SOC_SINGLE_RANGE("ASPRX2 Slot Position", CS35L41_SP_FRAME_RX_SLOT, 8, 0,
 			 7, 0),
+	SOC_ENUM("VPBR Release Rate", vpbr_rel_rate),
+	SOC_ENUM("VPBR Wait", vpbr_wait),
+	SOC_ENUM("VPBR Attack Rate", vpbr_atk_rate),
+	SOC_ENUM("VPBR Attack Volume", vpbr_atk_vol),
+	SOC_SINGLE_RANGE("VPBR Max Attenuation", CS35L41_VPBR_CFG,
+	     CS35L41_VPBR_MAX_ATT_SHIFT, 0, 15, 0),
+	SOC_ENUM("VPBR Threshold 1", vpbr_thld1),
+	SOC_ENUM("VPBR Enable", vpbr_enable),
 	SOC_SINGLE("Boost Class-H Tracking Enable", CS35L41_BSTCVRT_VCTRL2, 0,
 		   1, 0),
 	SOC_SINGLE("Boost Target Voltage", CS35L41_BSTCVRT_VCTRL1, 0, 0xAA, 0),
@@ -1663,6 +1744,14 @@ static irqreturn_t cs35l41_irq(int irq, void *data)
 		regmap_update_bits(
 			cs35l41->regmap, CS35L41_PWR_CTRL2, CS35L41_BST_EN_MASK,
 			CS35L41_BST_EN_DEFAULT << CS35L41_BST_EN_SHIFT);
+	}
+
+	if (status[0] & CS35L41_VPBR_FLAG_MASK) {
+		dev_crit(cs35l41->dev, "VPBR Flag!\n");
+		regmap_write(cs35l41->regmap, CS35L41_IRQ1_STATUS1,
+		     CS35L41_VPBR_FLAG_MASK);
+		regmap_update_bits(cs35l41->regmap, CS35L41_IRQ1_MASK1,
+		     CS35L41_VPBR_FLAG_MASK, CS35L41_VPBR_FLAG_MASK);
 	}
 
 	if (status[3] & CS35L41_OTP_BOOT_DONE) {
