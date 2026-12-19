@@ -99,6 +99,8 @@ static const unsigned char cs35l41_bst_slope_table[4] = { 0x75, 0x6B, 0x3B,
 static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 					int clk_id, int source,
 					unsigned int freq, int dir);
+static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
+				   enum cs35l41_cspl_mboxcmd cmd);
 
 static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kcontrol, int event)
@@ -118,13 +120,31 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 		return 0;
 	case SND_SOC_DAPM_PRE_PMD:
 		if (cs35l41->halo_booted == false) {
+			/* early_event clears dsp.booted, wm_halo_event
+			 * PRE_PMD clears dsp.running */
 			wm_halo_early_event(w, kcontrol, event);
 			wm_halo_event(w, kcontrol, event);
+		} else {
+			dev_dbg(cs35l41->dev,
+				"DSP1 PRE_PMD: halo_booted, keeping firmware loaded\n");
 		}
 	default:
 		return 0;
 	}
 }
+
+/*
+ * CSPL status -> mailbox command table, recovered from the stock
+ * audio_cirrus_cs35l41.ko (DAT_0010b160, .rodata+0x5558: {2, 2, 3}):
+ * RUNNING(0)->RESUME, PAUSED(1)->RESUME, RDY_FOR_REINIT(2)->REINIT.
+ * Any other status is an error; we do not guess a command for it.
+ */
+static const enum cs35l41_cspl_mboxcmd
+cs35l41_cspl_cmd_for_status[CSPL_MBOX_STS_RDY_FOR_REINIT + 1] = {
+	[CSPL_MBOX_STS_RUNNING] = CSPL_MBOX_CMD_RESUME,
+	[CSPL_MBOX_STS_PAUSED] = CSPL_MBOX_CMD_RESUME,
+	[CSPL_MBOX_STS_RDY_FOR_REINIT] = CSPL_MBOX_CMD_REINIT,
+};
 
 static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			       struct snd_kcontrol *kcontrol, int event)
@@ -133,12 +153,25 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(component);
+	unsigned int fw_status;
+	enum cs35l41_cspl_mboxcmd mboxcmd;
+	int ret = 0;
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		if (cs35l41->halo_booted == false) {
-			wm_halo_event(w, kcontrol, event);
+			ret = wm_halo_event(w, kcontrol, event);
+			if (ret) {
+				dev_err(cs35l41->dev,
+					"wm_halo_event POST_PMU failed: %d (fw=%d)\n",
+					ret, cs35l41->dsp.fw);
+				cs35l41->halo_booted = false;
+				return ret;
+			}
 			cs35l41->halo_booted = true;
+			dev_info(cs35l41->dev,
+				 "HALO booted (fw=%d, running=%d)\n",
+				 cs35l41->dsp.fw, cs35l41->dsp.running);
 			/* mixer_paths 在 PCM 打开前就写了 AMP Enable Switch，
 			 * 那时 DSP 还没起来，put 只缓存没写寄存器，这里补写。 */
 			if (cs35l41->amp_enable)
@@ -146,6 +179,46 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 					     CS35L41_DSP_VIRT1_MBOX_8,
 					     cs35l41->amp_enable);
 		}
+
+		/*
+		 * Stock cs35l41_dsp_load_ev: after wm_halo_event(2),
+		 * if the DSP reports running, read CSPL_MBOX_STS and
+		 * send the mailbox command selected by the status
+		 * table above.  On any failure clear halo_booted so
+		 * the next DSP1 power-up retries wm_halo_event instead
+		 * of staying permanently muted.
+		 */
+		if (cs35l41->dsp.running) {
+			ret = regmap_read(cs35l41->regmap,
+					  CS35L41_CSPL_MBOX_STS, &fw_status);
+			if (ret) {
+				dev_err(cs35l41->dev,
+					"Failed to read CSPL_MBOX_STS: %d\n",
+					ret);
+				cs35l41->halo_booted = false;
+				return ret;
+			}
+			if (fw_status > CSPL_MBOX_STS_RDY_FOR_REINIT) {
+				dev_err(cs35l41->dev,
+					"Firmware status is invalid(%u)\n",
+					fw_status);
+				cs35l41->halo_booted = false;
+				return -EINVAL;
+			}
+			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
+			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
+			dev_info(cs35l41->dev,
+				 "CSPL mailbox start: sts=%u cmd=%d ret=%d\n",
+				 fw_status, mboxcmd, ret);
+			if (ret) {
+				dev_err(cs35l41->dev,
+					"CSPL mailbox start failed (sts=%u cmd=%d): %d\n",
+					fw_status, mboxcmd, ret);
+				cs35l41->halo_booted = false;
+				return ret;
+			}
+		}
+		return ret;
 	default:
 		return 0;
 	}
@@ -174,6 +247,124 @@ static int cs35l41_halo_booted_put(struct snd_kcontrol *kcontrol,
 
 	cs35l41->halo_booted = ucontrol->value.integer.value[0];
 
+	return 0;
+}
+
+/*
+ * Serialise resets across the four amps: all four CS35L41s share the
+ * same reset GPIO (GPIO131), so pulsing it for one amp resets all of
+ * them.  Only the amp that obtained the GPIO descriptor in probe
+ * (-EBUSY "shared reset" for the others) can pulse it.
+ */
+static DEFINE_MUTEX(cs35l41_reset_lock);
+
+/*
+ * Bounded amp reset (stock cs35l41_amp_reset sequence): clear
+ * halo_booted, pulse the reset GPIO, wait for OTP_BOOT_DONE, sync the
+ * register cache and re-apply the DSP clock/core-control steps, with
+ * at most 5 restore attempts.  The stock cs35l41_restore() body
+ * (errata patches + OTP unpack + pdata reapply) is not ported; the
+ * attempts here are regcache_sync() only, and the firmware is
+ * reloaded lazily on the next DSP1 power-up (halo_booted==false makes
+ * cs35l41_dsp_power_ev queue boot_work again).  If this amp does not
+ * own the shared reset GPIO we can only clear halo_booted.
+ */
+static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
+{
+	int ret = 0, attempt, timeout;
+	unsigned int val;
+
+	dev_info(cs35l41->dev,
+		 "AMP reset requested (halo_booted=%d running=%d)\n",
+		 cs35l41->halo_booted, cs35l41->dsp.running);
+
+	if (!cs35l41->reset_gpio) {
+		dev_warn(cs35l41->dev,
+			 "reset GPIO not owned by this amp (shared reset), clearing halo_booted only\n");
+		cs35l41->halo_booted = false;
+		return -ENODEV;
+	}
+
+	mutex_lock(&cs35l41_reset_lock);
+
+	if (cs35l41->irq > 0)
+		disable_irq(cs35l41->irq);
+
+	cs35l41->halo_booted = false;
+	regcache_cache_only(cs35l41->regmap, true);
+	regcache_mark_dirty(cs35l41->regmap);
+	gpiod_set_value_cansleep(cs35l41->reset_gpio, 0);
+	usleep_range(2000, 2100);
+	gpiod_set_value_cansleep(cs35l41->reset_gpio, 1);
+	usleep_range(2000, 2100);
+	regcache_cache_only(cs35l41->regmap, false);
+
+	timeout = 100;
+	do {
+		if (timeout == 0) {
+			dev_err(cs35l41->dev,
+				"Timeout waiting for OTP_BOOT_DONE\n");
+			ret = -EBUSY;
+			goto out;
+		}
+		usleep_range(1000, 1100);
+		regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS4, &val);
+		timeout--;
+	} while (!(val & CS35L41_OTP_BOOT_DONE));
+
+	regcache_sync(cs35l41->regmap);
+	regmap_update_bits(cs35l41->regmap, CS35L41_DSP_CLK_CTRL, 0x3, 0x2);
+	regmap_update_bits(cs35l41->regmap, CS35L41_DSP1_CCM_CORE_CTRL,
+			   0x200, 0x200);
+	regmap_update_bits(cs35l41->regmap, CS35L41_DSP_CLK_CTRL, 0x3, 0x3);
+
+	for (attempt = 1; attempt <= 5; attempt++) {
+		ret = regcache_sync(cs35l41->regmap);
+		usleep_range(4000, 5000);
+		dev_info(cs35l41->dev, "cs35l41_restore attempt %d ret %d\n",
+			 attempt, ret);
+		if (!ret)
+			break;
+	}
+
+out:
+	if (cs35l41->irq > 0)
+		enable_irq(cs35l41->irq);
+	mutex_unlock(&cs35l41_reset_lock);
+
+	dev_info(cs35l41->dev, "AMP reset done ret=%d halo_booted=%d\n",
+		 ret, cs35l41->halo_booted);
+	return ret;
+}
+
+static void cs35l41_restart_work(struct work_struct *work)
+{
+	struct cs35l41_private *cs35l41 =
+		container_of(work, struct cs35l41_private, restart_work);
+	int ret = cs35l41_amp_reset(cs35l41);
+
+	dev_info(cs35l41->dev, "AMP restart finished ret=%d\n", ret);
+}
+
+static int cs35l41_amp_reset_get(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] = 0;
+	return 0;
+}
+
+static int cs35l41_amp_reset_put(struct snd_kcontrol *kcontrol,
+				 struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	if (ucontrol->value.integer.value[0]) {
+		dev_info(cs35l41->dev, "AMP Reset requested via mixer\n");
+		schedule_work(&cs35l41->restart_work);
+	}
 	return 0;
 }
 
@@ -663,6 +854,8 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 	SOC_ENUM("PCM Soft Ramp", pcm_sft_ramp),
 	SOC_SINGLE_EXT("DSP Booted", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_halo_booted_get, cs35l41_halo_booted_put),
+	SOC_SINGLE_EXT("AMP Reset", SND_SOC_NOPM, 0, 1, 0,
+		       cs35l41_amp_reset_get, cs35l41_amp_reset_put),
 	SOC_SINGLE_EXT("Fast Use Case Switch Enable", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_fast_switch_en_get, cs35l41_fast_switch_en_put),
 	SOC_SINGLE_EXT("Firmware Reload Tuning", SND_SOC_NOPM, 0, 1, 0,
@@ -960,7 +1153,6 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		snd_soc_component_get_drvdata(component);
 	enum cs35l41_cspl_mboxcmd mboxcmd = CSPL_MBOX_CMD_NONE;
 	int ret = 0;
-	enum cs35l41_cspl_mboxstate fw_status = CSPL_MBOX_STS_RUNNING;
 	int i;
 	bool pdn;
 	unsigned int val;
@@ -977,33 +1169,17 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 
 		usleep_range(1000, 1100);
 
-		if (cs35l41->dsp.running) {
-			regmap_read(cs35l41->regmap, CS35L41_DSP_MBOX_2,
-				    (unsigned int *)&fw_status);
-			switch (fw_status) {
-			case CSPL_MBOX_STS_RDY_FOR_REINIT:
-				mboxcmd = CSPL_MBOX_CMD_REINIT;
-				break;
-			case CSPL_MBOX_STS_PAUSED:
-				mboxcmd = CSPL_MBOX_CMD_RESUME;
-				break;
-			case CSPL_MBOX_STS_RUNNING:
-				/*
-				 * First time playing audio
-				 * means fw_status is running
-				 */
-				mboxcmd = CSPL_MBOX_CMD_RESUME;
-				break;
-			default:
-				dev_err(cs35l41->dev,
-					"Firmware status is invalid(%u)\n",
-					fw_status);
-				break;
-			}
-			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
-			regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK2,
-				     ~(1 << CS35L41_DSP_VIRT2_MBOX_SHIFT));
-		}
+		/*
+		 * The CSPL mailbox start command lives in
+		 * cs35l41_dsp_load_ev (stock behaviour); do not send a
+		 * second RESUME/REINIT from here.  Re-write the cached
+		 * AMP Enable level if the DSP is already booted, as
+		 * stock main_amp_event event 2 does.
+		 */
+		if (cs35l41->halo_booted)
+			regmap_write(cs35l41->regmap,
+				     CS35L41_DSP_VIRT1_MBOX_8,
+				     cs35l41->amp_enable);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		if (cs35l41->dsp.running) {
@@ -1026,6 +1202,11 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 				mboxcmd = CSPL_MBOX_CMD_PAUSE;
 			}
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
+			dev_info(cs35l41->dev,
+				 "CSPL mailbox stop: cmd=%d ret=%d\n",
+				 mboxcmd, ret);
+			regmap_write(cs35l41->regmap,
+				     CS35L41_DSP_VIRT1_MBOX_8, 0);
 		}
 		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 				   CS35L41_PLL_FORCE_EN_MASK, 0);
@@ -2309,6 +2490,7 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	cs35l41->fast_switch_en = false;
 	cs35l41->fast_switch_file_idx = 0;
 	cs35l41->reload_tuning = false;
+	INIT_WORK(&cs35l41->restart_work, cs35l41_restart_work);
 
 	for (i = 0; i < ARRAY_SIZE(cs35l41_supplies); i++)
 		cs35l41->supplies[i].supply = cs35l41_supplies[i];
