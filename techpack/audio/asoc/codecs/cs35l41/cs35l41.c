@@ -339,6 +339,8 @@ static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41)
 	int i, ret = 0, retries;
 	unsigned int status = 0;
 	bool woke = false;
+	unsigned int rx_slot = 0;
+	bool rx_slot_valid = false;
 
 	if (cs35l41->hibernate_state != CS35L41_HIBERNATE_STANDBY)
 		return 0;
@@ -346,6 +348,20 @@ static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41)
 	for (i = 0; i < CS35L41_CTRL_CACHE_SIZE; i++)
 		regmap_read(cs35l41->regmap, cs35l41_ctl_cache_regs[i],
 			   &cs35l41->ctl_cache[i]);
+
+	/* SP_FRAME_RX_SLOT is not in the ctl cache and the
+	 * drop_region below invalidates its regcache entry, so
+	 * with runtime-channel-switch capture the effective
+	 * mixer-owned value from the cache now (still
+	 * cache-only here, so no bus access to the hibernated
+	 * part) and rewrite it after the drop below.
+	 * cs35l41_restore() deliberately leaves RX slots alone
+	 * in that mode.
+	 */
+	if (cs35l41->pdata.runtime_channel_switch &&
+	    !regmap_read(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT,
+			 &rx_slot))
+		rx_slot_valid = true;
 
 	regcache_cache_only(cs35l41->regmap, false);
 
@@ -396,6 +412,10 @@ static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41)
 	for (i = 0; i < CS35L41_CTRL_CACHE_SIZE; i++)
 		regmap_write(cs35l41->regmap, cs35l41_ctl_cache_regs[i],
 			   cs35l41->ctl_cache[i]);
+
+	if (rx_slot_valid)
+		regmap_write(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT,
+			     rx_slot);
 
 	for (retries = 1; retries <= 5; retries++) {
 		ret = cs35l41_restore(cs35l41);
@@ -3501,14 +3521,27 @@ static int cs35l41_restore(struct cs35l41_private *cs35l41)
 		dev_warn(cs35l41->dev,
 		  "cs35l41_restore: set_pdata failed: %d\n", ret);
 
-	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT,
-	     CS35L41_ASP_RX1_SLOT_MASK,
-	     ((cs35l41->pdata.right_channel) ? 1 : 0)
-	     << CS35L41_ASP_RX1_SLOT_SHIFT);
-	regmap_update_bits(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT,
-	     CS35L41_ASP_RX2_SLOT_MASK,
-	     ((cs35l41->pdata.right_channel) ? 0 : 1)
-	     << CS35L41_ASP_RX2_SLOT_SHIFT);
+	/* RX slots: with runtime-channel-switch the effective
+	 * RX1/RX2 mapping is owned by the ASPRX Slot mixer
+	 * controls (hw_params skips programming then too), so
+	 * restore must not overwrite it from right-channel-amp.
+	 * The value is already in the regcache (non-volatile,
+	 * default 0x100): amp_reset syncs it to hardware via
+	 * regcache_sync() before calling restore(), and
+	 * exit_hibernate() rewrites the pre-drop snapshot
+	 * before calling restore().  Without the property keep
+	 * the stock right-channel programming below unchanged.
+	 */
+	if (!cs35l41->pdata.runtime_channel_switch) {
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT,
+		     CS35L41_ASP_RX1_SLOT_MASK,
+		     ((cs35l41->pdata.right_channel) ? 1 : 0)
+		     << CS35L41_ASP_RX1_SLOT_SHIFT);
+		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT,
+		     CS35L41_ASP_RX2_SLOT_MASK,
+		     ((cs35l41->pdata.right_channel) ? 0 : 1)
+		     << CS35L41_ASP_RX2_SLOT_SHIFT);
+	}
 
 	if (cs35l41->reset_cache.extclk_cfg) {
 		if (cs35l41->clksrc == CS35L41_PLLSRC_SCLK)
