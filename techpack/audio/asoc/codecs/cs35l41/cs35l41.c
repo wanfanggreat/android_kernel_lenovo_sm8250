@@ -16,6 +16,7 @@
 #include <linux/moduleparam.h>
 #include <linux/version.h>
 #include <linux/kernel.h>
+#include <linux/limits.h>
 #include <linux/init.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
@@ -582,6 +583,173 @@ static int cs35l41_halo_booted_put(struct snd_kcontrol *kcontrol,
 		snd_soc_component_get_drvdata(component);
 
 	cs35l41->halo_booted = ucontrol->value.integer.value[0];
+
+	return 0;
+}
+
+/*
+ * Read-only DSP/amp status controls.  These exist so a DSP
+ * bring-up test can read state with tinymix without writing any
+ * mixer control first (writing e.g. DSP Booted or a coeff
+ * control can itself disturb the state under test).  All puts
+ * return -EPERM via cs35l41_status_put().  Gets are lock-free
+ * reads of already-published state, like cs35l41_halo_booted_get();
+ * the CSPL status get is the only one that touches the bus, and
+ * only while the DSP is running and not hibernating (otherwise
+ * it returns the last cached status, 255 = unknown).
+ */
+static int cs35l41_status_put(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	return -EPERM;
+}
+
+static int cs35l41_dsp_booted_status_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.booted;
+
+	return 0;
+}
+
+static int cs35l41_dsp_running_status_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.running;
+
+	return 0;
+}
+
+static int cs35l41_dsp_fw_index_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	/* Index into the existing DSP1 Firmware enum (0 = protection,
+	 * 1 = calibration on this DT); the enum control itself and
+	 * debugfs wmfw_file_name give the firmware names.
+	 */
+	ucontrol->value.integer.value[0] = cs35l41->dsp.fw;
+
+	return 0;
+}
+
+static int cs35l41_cspl_status_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	unsigned int sts;
+	int ret = 0;
+
+	if (cs35l41->dsp.running &&
+	    cs35l41->hibernate_state != CS35L41_HIBERNATE_STANDBY) {
+		ret = regmap_read(cs35l41->regmap, CS35L41_CSPL_MBOX_STS, &sts);
+		if (!ret && sts <= CSPL_MBOX_STS_HIBERNATE)
+			cs35l41->cspl_sts_last = sts;
+	}
+
+	/* 0=RUNNING, 1=PAUSED, 2=RDY_FOR_REINIT, 3=HIBERNATE, 255=unknown */
+	if (cs35l41->cspl_sts_last >= 0 &&
+	    cs35l41->cspl_sts_last <= CSPL_MBOX_STS_HIBERNATE)
+		ucontrol->value.integer.value[0] = cs35l41->cspl_sts_last;
+	else
+		ucontrol->value.integer.value[0] = 255;
+
+	return 0;
+}
+
+static int cs35l41_cal_staging_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	struct wm_adsp *dsp = &cs35l41->dsp;
+	int mask = 0;
+
+	/* Staging bitmask: bit0 CAL_R, bit1 CAL_STATUS,
+	 * bit2 CAL_CHECKSUM, bit3 CAL_AMBIENT pending a push.
+	 */
+	if (dsp->cal_z_valid)
+		mask |= 0x01;
+	if (dsp->cal_status_valid)
+		mask |= 0x02;
+	if (dsp->cal_chksum_valid)
+		mask |= 0x04;
+	if (dsp->ambient_valid)
+		mask |= 0x08;
+
+	ucontrol->value.integer.value[0] = mask;
+
+	return 0;
+}
+
+static int cs35l41_cal_pushed_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.cal_pushed;
+
+	return 0;
+}
+
+static int cs35l41_amp_fault_count_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->fault_count;
+
+	return 0;
+}
+
+static int cs35l41_amp_last_fault_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	/* See the CS35L41_FAULT_* codes above cs35l41_irq(). */
+	ucontrol->value.integer.value[0] = cs35l41->fault_last_code;
+
+	return 0;
+}
+
+static int cs35l41_hibernate_state_get(struct snd_kcontrol *kcontrol,
+	     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->hibernate_state;
 
 	return 0;
 }
@@ -1484,6 +1652,24 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 	SOC_ENUM("PCM Soft Ramp", pcm_sft_ramp),
 	SOC_SINGLE_EXT("DSP Booted", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_halo_booted_get, cs35l41_halo_booted_put),
+	SOC_SINGLE_EXT("DSP State Booted", SND_SOC_NOPM, 0, 1, 0,
+	     cs35l41_dsp_booted_status_get, cs35l41_status_put),
+	SOC_SINGLE_EXT("DSP State Running", SND_SOC_NOPM, 0, 1, 0,
+	     cs35l41_dsp_running_status_get, cs35l41_status_put),
+	SOC_SINGLE_EXT("DSP Firmware Index", SND_SOC_NOPM, 0, 255, 0,
+	     cs35l41_dsp_fw_index_get, cs35l41_status_put),
+	SOC_SINGLE_EXT("CSPL Mailbox Status", SND_SOC_NOPM, 0, 255, 0,
+	     cs35l41_cspl_status_get, cs35l41_status_put),
+	SOC_SINGLE_EXT("Calibration Staging Valid", SND_SOC_NOPM, 0, 255, 0,
+	     cs35l41_cal_staging_get, cs35l41_status_put),
+	SOC_SINGLE_EXT("Calibration Pushed", SND_SOC_NOPM, 0, 1, 0,
+	     cs35l41_cal_pushed_get, cs35l41_status_put),
+	SOC_SINGLE_EXT("Amp Fault Count", SND_SOC_NOPM, 0, INT_MAX, 0,
+	     cs35l41_amp_fault_count_get, cs35l41_status_put),
+	SOC_SINGLE_EXT("Amp Last Fault", SND_SOC_NOPM, 0, 255, 0,
+	     cs35l41_amp_last_fault_get, cs35l41_status_put),
+	SOC_SINGLE_EXT("DSP Hibernate State", SND_SOC_NOPM, 0, 3, 0,
+	     cs35l41_hibernate_state_get, cs35l41_status_put),
 	SOC_SINGLE_EXT("AMP Reset", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_amp_reset_get, cs35l41_amp_reset_put),
 	SOC_SINGLE_EXT("Hibernate Force Wake", SND_SOC_NOPM, 0, 1, 0,
@@ -1633,6 +1819,23 @@ static int cs35l41_otp_unpack(void *data)
 	return 0;
 }
 
+/*
+ * Amp fault codes returned by the Amp Last Fault control:
+ * 0 none, 1 amp short, 2 over-temperature warning,
+ * 3 over-temperature error, 4 VBST over-voltage,
+ * 5 DCM VBST under-voltage, 6 LBST (boost short),
+ * 7 VPBR flag, 8 DSP DC-current detect.
+ */
+#define CS35L41_FAULT_NONE 0
+#define CS35L41_FAULT_AMP_SHORT 1
+#define CS35L41_FAULT_TEMP_WARN 2
+#define CS35L41_FAULT_TEMP_ERR 3
+#define CS35L41_FAULT_BST_OVP 4
+#define CS35L41_FAULT_BST_UVP 5
+#define CS35L41_FAULT_BST_SHORT 6
+#define CS35L41_FAULT_VPBR 7
+#define CS35L41_FAULT_DC 8
+
 static irqreturn_t cs35l41_irq(int irq, void *data)
 {
 	struct cs35l41_private *cs35l41 = data;
@@ -1654,6 +1857,40 @@ static irqreturn_t cs35l41_irq(int irq, void *data)
 	if (!(status[0] & ~masks[0]) && !(status[1] & ~masks[1]) &&
 	    !(status[2] & ~masks[2]) && !(status[3] & ~masks[3]))
 		return IRQ_NONE;
+
+	/*
+	 * Record the fault for the read-only Amp Fault controls
+	 * (count once per interrupt with any fault bit present;
+	 * last-code follows the handler order below, VPBR/DC last).
+	 */
+	{
+		unsigned int fault_mask = status[0] &
+		 (CS35L41_AMP_SHORT_ERR | CS35L41_TEMP_WARN | CS35L41_TEMP_ERR |
+		  CS35L41_BST_OVP_ERR | CS35L41_BST_DCM_UVP_ERR |
+		  CS35L41_BST_SHORT_ERR | CS35L41_VPBR_FLAG_MASK);
+		bool dc = status[1] & (1 << CS35L41_DSP_VIRT2_MBOX_SHIFT);
+
+		if (fault_mask || dc) {
+			cs35l41->fault_count++;
+			cs35l41->fault_last_mask = fault_mask;
+			if (status[0] & CS35L41_AMP_SHORT_ERR)
+				cs35l41->fault_last_code = CS35L41_FAULT_AMP_SHORT;
+			else if (status[0] & CS35L41_TEMP_WARN)
+				cs35l41->fault_last_code = CS35L41_FAULT_TEMP_WARN;
+			else if (status[0] & CS35L41_TEMP_ERR)
+				cs35l41->fault_last_code = CS35L41_FAULT_TEMP_ERR;
+			else if (status[0] & CS35L41_BST_OVP_ERR)
+				cs35l41->fault_last_code = CS35L41_FAULT_BST_OVP;
+			else if (status[0] & CS35L41_BST_DCM_UVP_ERR)
+				cs35l41->fault_last_code = CS35L41_FAULT_BST_UVP;
+			else if (status[0] & CS35L41_BST_SHORT_ERR)
+				cs35l41->fault_last_code = CS35L41_FAULT_BST_SHORT;
+			else if (fault_mask & CS35L41_VPBR_FLAG_MASK)
+				cs35l41->fault_last_code = CS35L41_FAULT_VPBR;
+			else
+				cs35l41->fault_last_code = CS35L41_FAULT_DC;
+		}
+	}
 
 	/*
 	 * The following interrupts require a
@@ -2279,7 +2516,16 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_RX_WL,
 				   CS35L41_ASP_RX_WL_MASK,
 				   asp_wl << CS35L41_ASP_RX_WL_SHIFT);
-		if (cs35l41->i2s_mode) {
+	/* Stock cs35l41_pcm_hw_params (0x104660): when
+	 * cirrus,runtime-channel-switch is set it skips RX slot
+	 * programming here entirely, leaving the ASPRX1/2 Slot
+	 * Position mixer controls (and the regcache default
+	 * 0x100) in charge at runtime -- the driver itself never
+	 * swaps channels.  Without the property it programs
+	 * RX1/RX2 from right-channel-amp.
+	 */
+	if (cs35l41->i2s_mode &&
+	    !cs35l41->pdata.runtime_channel_switch) {
 			regmap_update_bits(
 				cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT,
 				CS35L41_ASP_RX1_SLOT_MASK,
@@ -2968,13 +3214,15 @@ static int cs35l41_handle_of_data(struct device *dev,
 
 	/*
 	 * Optional stock DT properties.  runtime-channel-switch is
-	 * present (=1) on this platform's DT; it is parsed for parity
-	 * (no runtime channel-swap behaviour is implemented here --
-	 * rotation handling lives in the HAL via DSP CH_BAL controls).
+	 * present (=1) on this platform's DT: stock
+	 * cs35l41_pcm_hw_params skips RX-slot programming when it
+	 * is set (see there); there is no driver-side runtime
+	 * channel swap -- rotation handling lives in the HAL via
+	 * DSP CH_BAL controls and the ASPRX slot mixer controls.
 	 * disable-wake-ctrl gates cs35l41_pcm_source_event().
-	 * tuning-has-prefix/fwname-use-revid/hibernate-enable are
-	 * stored only: wmfw naming and hibernate are not implemented,
-	 * and this platform's DT does not set them.
+	 * tuning-has-prefix/fwname-use-revid are stored only (wmfw
+	 * naming is not implemented, and this DT does not set them);
+	 * hibernate-enable gates hibernate in probe (not set here).
 	 */
 	ret = of_property_read_u32(np, "cirrus,runtime-channel-switch",
 				   &val);

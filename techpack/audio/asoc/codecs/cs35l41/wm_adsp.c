@@ -4410,8 +4410,10 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 			if (ret)
 				adsp_warn(dsp, "CAL_R write failed: %d\n",
 					  ret);
-			else
+			else {
 				dsp->cal_z_valid = false;
+				dsp->cal_pushed = true;
+			}
 		}
 
 		if (dsp->cal_status_valid) {
@@ -4422,8 +4424,10 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 				adsp_warn(dsp,
 					  "CAL_STATUS write failed: %d\n",
 					  ret);
-			else
+			else {
 				dsp->cal_status_valid = false;
+				dsp->cal_pushed = true;
+			}
 		}
 
 		if (dsp->cal_chksum_valid) {
@@ -4434,8 +4438,10 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 				adsp_warn(dsp,
 					  "CAL_CHECKSUM write failed: %d\n",
 					  ret);
-			else
+			else {
 				dsp->cal_chksum_valid = false;
+				dsp->cal_pushed = true;
+			}
 		}
 
 	} else if (!strcmp(fw_name, "calibration") ||
@@ -4453,8 +4459,10 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 				adsp_warn(dsp,
 					  "CAL_AMBIENT write failed: %d\n",
 					  ret);
-			else
+			else {
 				dsp->ambient_valid = false;
+				dsp->cal_pushed = true;
+			}
 		} else {
 			adsp_dbg(dsp,
 				 "No explicit DSP Set ambient; keeping firmware/HAL value\n");
