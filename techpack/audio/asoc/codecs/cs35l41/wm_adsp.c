@@ -429,17 +429,11 @@
  */
 #define HALO_STREAM_ARB_MSTR_SEL_DEFAULT 0xfc
 
-static const unsigned int halo_mpu_access[18] = {
-	HALO_MPU_WINDOW_ACCESS_0, HALO_MPU_XREG_ACCESS_0,
-	HALO_MPU_YREG_ACCESS_0,	  HALO_MPU_XMEM_ACCESS_1,
-	HALO_MPU_YMEM_ACCESS_1,	  HALO_MPU_WINDOW_ACCESS_1,
-	HALO_MPU_XREG_ACCESS_1,	  HALO_MPU_YREG_ACCESS_1,
-	HALO_MPU_XMEM_ACCESS_2,	  HALO_MPU_YMEM_ACCESS_2,
-	HALO_MPU_WINDOW_ACCESS_2, HALO_MPU_XREG_ACCESS_2,
-	HALO_MPU_YREG_ACCESS_2,	  HALO_MPU_XMEM_ACCESS_3,
-	HALO_MPU_YMEM_ACCESS_3,	  HALO_MPU_WINDOW_ACCESS_3,
-	HALO_MPU_XREG_ACCESS_3,	  HALO_MPU_YREG_ACCESS_3,
-};
+/* HALO MPU bank access registers are configured by the fixed 23-entry
+ * sequence in wm_halo_configure_mpu() (recovered from the stock
+ * audio_cirrus_wm_adsp.ko wm_halo_event); the old halo_mpu_access[]
+ * dynamic table is no longer used.
+ */
 
 struct wm_adsp_buf {
 	struct list_head list;
@@ -501,9 +495,12 @@ static const char *wm_vpu_fw_text[WM_VPU_NUM_FW] = {
 	[WM_VPU_FW_MISC] = "Misc",
 };
 
-#define CAL_R_DEFAULT 8392
-
-#define AMBIENT_DEFAULT 30
+/*
+ * No CAL_R/ambient defaults are seeded in wm_halo_init(): stock
+ * wm_halo_init() contains no calibration initialisation at all.
+ * This constant is only the stock HAL checksum rule
+ * (CAL_CHECKSUM = CAL_R + 1) used when CAL_Z is explicitly set.
+ */
 #define CAL_STATUS_DEFAULT 1
 
 static const char *wm_adsp_fw_text[WM_ADSP_NUM_FW] = {
@@ -785,8 +782,6 @@ static const char *wm_adsp_mem_region_name(unsigned int type)
 }
 static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w);
 static int wm_adsp_k_ctl_put(struct wm_adsp *dsp, const char *name, int value);
-static int wm_adsp_k_ctl_get(struct wm_adsp *dsp, const char *name);
-
 #ifdef CONFIG_DEBUG_FS
 static void wm_adsp_debugfs_save_wmfwname(struct wm_adsp *dsp, const char *s)
 {
@@ -1008,7 +1003,14 @@ static int wm_adsp_cal_z_put(struct snd_kcontrol *kcontrol,
 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
 
 	dsp->cal_z = ucontrol->value.enumerated.item[0];
+	dsp->cal_z_valid = true;
+	/* Writing CAL_Z also stages the derived checksum
+	 * (CAL_R + 1, the stock HAL rule) for the same one-time
+	 * push: a CAL_Z write authorises the CAL_CHECKSUM staging
+	 * even without an explicit CAL_CHKSUM write.
+	 */
 	dsp->cal_chksum = dsp->cal_z + CAL_STATUS_DEFAULT;
+	dsp->cal_chksum_valid = true;
 
 	pr_info("put cal_z = %d, cal_checksum = %d\n", dsp->cal_z,
 		dsp->cal_chksum);
@@ -1037,6 +1039,7 @@ static int wm_adsp_ambient_put(struct snd_kcontrol *kcontrol,
 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
 
 	dsp->ambient = ucontrol->value.enumerated.item[0];
+	dsp->ambient_valid = true;
 
 	pr_info("put ambient = %d\n", dsp->ambient);
 
@@ -1064,6 +1067,7 @@ static int wm_adsp_cal_status_put(struct snd_kcontrol *kcontrol,
 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
 
 	dsp->cal_status = ucontrol->value.enumerated.item[0];
+	dsp->cal_status_valid = true;
 
 	pr_info("put calib status = %d\n", dsp->cal_status);
 
@@ -1092,6 +1096,7 @@ static int wm_adsp_cal_chksum_put(struct snd_kcontrol *kcontrol,
 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
 
 	dsp->cal_chksum = ucontrol->value.enumerated.item[0];
+	dsp->cal_chksum_valid = true;
 
 	pr_info("put calib checksum = %d\n", dsp->cal_chksum);
 
@@ -1823,6 +1828,26 @@ static void wm_adsp_free_ctl_blk(struct wm_coeff_ctl *ctl)
 	kfree(ctl);
 }
 
+/*
+ * Firmware name for control naming: prefer the DT-provided enum text
+ * (e.g. "protection"/"calibration" from wm_adsp_of_parse_firmware,
+ * whose index is what dsp->fw holds on this platform) and fall back
+ * to the static wm_adsp_fw_text[] table.  Using the static table
+ * unconditionally named DT-loaded controls e.g. "MBC/VSS" for
+ * protection firmware, which broke both wm_adsp_ctl_fixup_base()
+ * (pointer comparison against fw_enum.texts) and any HAL looking
+ * for "SPKn DSP1X protection cd <ctl>".
+ */
+static const char *wm_adsp_get_fw_name(struct wm_adsp *dsp)
+{
+	if (dsp->fw_enum.texts && dsp->fw >= 0 &&
+	    dsp->fw < dsp->fw_enum.items)
+		return dsp->fw_enum.texts[dsp->fw];
+	if (dsp->fw >= 0 && dsp->fw < WM_ADSP_NUM_FW)
+		return wm_adsp_fw_text[dsp->fw];
+	return "Unknown";
+}
+
 static int wm_adsp_create_control(struct wm_adsp *dsp,
 				  const struct wm_adsp_alg_region *alg_region,
 				  unsigned int offset, unsigned int len,
@@ -1850,7 +1875,7 @@ static int wm_adsp_create_control(struct wm_adsp *dsp,
 	default:
 		ret = snprintf(name, SNDRV_CTL_ELEM_ID_NAME_MAXLEN,
 			       "DSP%d%c %.12s %x", dsp->num, *region_name,
-			       wm_adsp_fw_text[dsp->fw], alg_region->alg);
+			       wm_adsp_get_fw_name(dsp), alg_region->alg);
 		break;
 	}
 	/* Truncate the subname from the start if it is too long */
@@ -1880,7 +1905,7 @@ static int wm_adsp_create_control(struct wm_adsp *dsp,
 	ctl = kzalloc(sizeof(*ctl), GFP_KERNEL);
 	if (!ctl)
 		return -ENOMEM;
-	ctl->fw_name = wm_adsp_fw_text[dsp->fw];
+	ctl->fw_name = wm_adsp_get_fw_name(dsp);
 	ctl->alg_region = *alg_region;
 	ctl->name = kmemdup(name, strlen(name) + 1, GFP_KERNEL);
 	if (!ctl->name) {
@@ -3702,107 +3727,54 @@ error:
 	return ret;
 }
 
+/*
+ * Configure the HALO MPU with the fixed 23-entry sequence used by the
+ * stock driver (wm_halo_event event 2 in audio_cirrus_wm_adsp.ko,
+ * recovered by disassembly): unlock HALO_MPU_LOCK_CONFIG with
+ * 0x5555/0xaaaa, write XMEM/YMEM access of every bank with 0xffffffff,
+ * WINDOW/XREG/YREG access with lock_cfg, then lock with 0.  In the
+ * stock image the delay_us word of the 0xffffffff entries is also
+ * 0xffffffff (the stock multi-write path ignores it); we set delay 0
+ * explicitly so the sequence is also safe on the per-register path.
+ * lock_cfg follows the old dynamic implementation:
+ * (dsp->unlock_all) ? 0xffffffff : 0.
+ */
 static int wm_halo_configure_mpu(struct wm_adsp *dsp)
 {
 	struct regmap *regmap = dsp->regmap;
-	int i = 0, len = 0, ret;
-	unsigned int sysinfo_base = dsp->base_sysinfo, dsp_base = dsp->base;
-	unsigned int xm_sz, xm_bank_sz, ym_sz, ym_bank_sz;
-	unsigned int xm_acc_cfg, ym_acc_cfg;
-	unsigned int lock_cfg;
+	unsigned int base = dsp->base;
+	unsigned int lock_cfg = (dsp->unlock_all) ? 0xFFFFFFFF : 0;
+	struct reg_sequence regs[] = {
+		{ base + HALO_MPU_LOCK_CONFIG, HALO_MPU_UNLOCK_CODE_0, 0 },
+		{ base + HALO_MPU_LOCK_CONFIG, HALO_MPU_UNLOCK_CODE_1, 0 },
+		{ base + HALO_MPU_XMEM_ACCESS_0, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_YMEM_ACCESS_0, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_WINDOW_ACCESS_0, lock_cfg, 0 },
+		{ base + HALO_MPU_XREG_ACCESS_0, lock_cfg, 0 },
+		{ base + HALO_MPU_YREG_ACCESS_0, lock_cfg, 0 },
+		{ base + HALO_MPU_XMEM_ACCESS_1, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_YMEM_ACCESS_1, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_WINDOW_ACCESS_1, lock_cfg, 0 },
+		{ base + HALO_MPU_XREG_ACCESS_1, lock_cfg, 0 },
+		{ base + HALO_MPU_YREG_ACCESS_1, lock_cfg, 0 },
+		{ base + HALO_MPU_XMEM_ACCESS_2, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_YMEM_ACCESS_2, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_WINDOW_ACCESS_2, lock_cfg, 0 },
+		{ base + HALO_MPU_XREG_ACCESS_2, lock_cfg, 0 },
+		{ base + HALO_MPU_YREG_ACCESS_2, lock_cfg, 0 },
+		{ base + HALO_MPU_XMEM_ACCESS_3, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_YMEM_ACCESS_3, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_WINDOW_ACCESS_3, lock_cfg, 0 },
+		{ base + HALO_MPU_XREG_ACCESS_3, lock_cfg, 0 },
+		{ base + HALO_MPU_YREG_ACCESS_3, lock_cfg, 0 },
+		{ base + HALO_MPU_LOCK_CONFIG, 0, 0 },
+	};
+	int ret;
 
-	ret = regmap_read(regmap, sysinfo_base + HALO_SYS_INFO_XM_BANK_SIZE,
-			  &xm_bank_sz);
-	if (ret) {
-		adsp_err(dsp, "Failed to read XM bank size.\n");
-		goto err;
-	}
-
-	if (!xm_bank_sz) {
-		adsp_err(dsp, "Failed to configure MPU (XM_BANK_SIZE = 0)\n");
-		goto err;
-	}
-
-	ret = regmap_read(regmap, sysinfo_base + HALO_SYS_INFO_YM_BANK_SIZE,
-			  &ym_bank_sz);
-	if (ret) {
-		adsp_err(dsp, "Failed to read YM bank size.\n");
-		goto err;
-	}
-
-	if (!ym_bank_sz) {
-		adsp_err(dsp, "Failed to configure MPU (YM_BANK_SIZE = 0)\n");
-		goto err;
-	}
-
-	ret = regmap_read(regmap, sysinfo_base + HALO_SYS_INFO_XM_SRAM_SIZE,
-			  &xm_sz);
-	if (ret) {
-		adsp_err(dsp, "Failed to read XM size.\n");
-		goto err;
-	}
-
-	ret = regmap_read(regmap, sysinfo_base + HALO_SYS_INFO_YM_SRAM_SIZE,
-			  &ym_sz);
-	if (ret) {
-		adsp_err(dsp, "Failed to read YM size.\n");
-		goto err;
-	}
-
-	adsp_dbg(
-		dsp,
-		"XM size 0x%x XM bank size 0x%x YM size 0x%x YM bank size 0x%x\n",
-		xm_sz, xm_bank_sz, ym_sz, ym_bank_sz);
-
-	/* calculate amount of banks to unlock */
-	xm_acc_cfg = (1 << (xm_sz / xm_bank_sz)) - 1;
-	ym_acc_cfg = (1 << (ym_sz / ym_bank_sz)) - 1;
-
-	/* unlock MPU */
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_LOCK_CONFIG,
-			   HALO_MPU_UNLOCK_CODE_0);
-	if (ret) {
-		adsp_err(dsp, "Error while unlocking MPU: %d\n", ret);
-		goto err;
-	}
-
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_LOCK_CONFIG,
-			   HALO_MPU_UNLOCK_CODE_1);
-	if (ret) {
-		adsp_err(dsp, "Error while unlocking MPU: %d\n", ret);
-		goto err;
-	}
-
-	adsp_dbg(dsp, "Unlocking XM (cfg: %x) and YM (cfg: %x)", xm_acc_cfg,
-		 ym_acc_cfg);
-
-	/* unlock XMEM and YMEM */
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_XMEM_ACCESS_0,
-			   xm_acc_cfg);
+	ret = regmap_multi_reg_write(regmap, regs, ARRAY_SIZE(regs));
 	if (ret)
-		goto err;
+		adsp_err(dsp, "Error configuring MPU: %d\n", ret);
 
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_YMEM_ACCESS_0,
-			   ym_acc_cfg);
-	if (ret)
-		goto err;
-
-	len = sizeof(halo_mpu_access) / sizeof(halo_mpu_access[0]);
-	/* configure all other banks */
-	lock_cfg = (dsp->unlock_all) ? 0xFFFFFFFF : 0;
-	for (i = 0; i < len; i++) { /* TODO: think if can be done without LUT */
-		ret = regmap_write(regmap, dsp_base + halo_mpu_access[i],
-				   lock_cfg);
-		if (ret)
-			goto err;
-	}
-
-	/* lock MPU */
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_LOCK_CONFIG, 0);
-	if (ret)
-		adsp_err(dsp, "Error while locking MPU: %d\n", ret);
-
-err:
 	return ret;
 }
 
@@ -4191,6 +4163,22 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 			ret = -EIO;
 			goto err;
 		}
+
+		/*
+		 * Release the HALO core from reset (stock wm_halo_event
+		 * event 2).  This must happen after boot_work has loaded
+		 * the firmware and before controls are synced / the MPU
+		 * is configured / HALO_CORE_EN is set; on failure the err
+		 * path below clears HALO_CORE_EN again.
+		 */
+		ret = regmap_update_bits(dsp->regmap,
+					 dsp->base + HALO_CCM_CORE_CONTROL,
+					 HALO_CORE_RESET, HALO_CORE_RESET);
+		if (ret != 0) {
+			adsp_err(dsp, "Error while resetting core: %d\n", ret);
+			goto err;
+		}
+
 		wm_halo_apply_calibration(w);
 
 		/* Sync set controls */
@@ -4247,10 +4235,35 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		}
 
 		dsp->running = true;
+		adsp_info(dsp, "HALO core started (fw=%d, running=1)\n",
+			  dsp->fw);
 
 		mutex_unlock(&dsp->pwr_lock);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
+		/*
+		 * Stock wm_halo_event event 4 first walks enabled acked
+		 * controls and sends them event 1.  The shipped
+		 * spk-prot/spk-diag wmfw files contain no 0x1000/0x1001
+		 * controls (all 56 are bytes type), so this is normally
+		 * a no-op safety net; keep it for firmware variants.
+		 */
+		{
+			struct wm_coeff_ctl *ctl;
+			int r;
+
+			list_for_each_entry(ctl, &dsp->ctl_list, list) {
+				if (ctl->type != WMFW_CTL_TYPE_ACKED)
+					continue;
+				if (!ctl->enabled)
+					continue;
+				r = wm_coeff_write_acked_control(ctl, 1);
+				if (r)
+					adsp_warn(dsp,
+						  "Failed to send 0x%x event to alg 0x%x (%d)\n",
+						  1, ctl->alg_region.alg, r);
+			}
+		}
 		/* Tell the firmware to cleanup */
 		wm_adsp_signal_event_controls(dsp, WM_ADSP_FW_EVENT_SHUTDOWN);
 		/* manually stop dsp watch-dog */
@@ -4309,24 +4322,6 @@ static int wm_coeff_k_put(struct snd_kcontrol *kctl,
 
 	return ret;
 }
-static int wm_coeff_k_get(struct snd_kcontrol *kctl,
-			  struct snd_ctl_elem_value *ucontrol)
-{
-	struct soc_bytes_ext *bytes_ext =
-		(struct soc_bytes_ext *)kctl->private_value;
-	struct wm_coeff_ctl *ctl = bytes_ext_to_ctl(bytes_ext);
-	char *p = ucontrol->value.bytes.data;
-	int ret = 0;
-
-	if (ctl->flags & WMFW_CTL_FLAG_VOLATILE) {
-		ret = wm_coeff_read_control(ctl, p, ctl->len);
-	} else {
-		ret = wm_coeff_read_control(ctl, ctl->cache, ctl->len);
-		memcpy(p, ctl->cache, ctl->len);
-	}
-
-	return ret;
-}
 static int wm_adsp_k_ctl_put(struct wm_adsp *dsp, const char *name, int value)
 {
 	struct snd_kcontrol *kctl = NULL;
@@ -4348,131 +4343,126 @@ static int wm_adsp_k_ctl_put(struct wm_adsp *dsp, const char *name, int value)
 	return 0;
 }
 
-static int wm_adsp_k_ctl_get(struct wm_adsp *dsp, const char *name)
-{
-	struct snd_kcontrol *kctl = NULL;
-	struct snd_ctl_elem_value ucontrol;
-	struct snd_soc_card *card = dsp->component->card;
-
-	int value = 0;
-
-	kctl = snd_soc_card_get_kcontrol(card, name);
-	if (kctl == NULL) {
-		adsp_warn(dsp, "%s: %s isn't found\n", __func__, name);
-		return -1;
-	}
-
-	wm_coeff_k_get(kctl, &ucontrol);
-	memcpy((char *)&value, (char *)ucontrol.value.bytes.data,
-	       sizeof(value));
-	value = be32_to_cpu(value);
-
-	adsp_dbg(dsp, "%s: %s:0x%x\n", __func__, kctl->id.name, value);
-
-	return 0;
-}
-
+/*
+ * Write speaker calibration values into the running firmware.
+ *
+ * Firmware selection is by actual firmware name (DT enum text, e.g.
+ * "protection"/"calibration", or the static table name), not by the
+ * old enum indices 9/10/11 which never match when DT firmware
+ * overrides are in use (dsp->fw is then 0/1).  Controls are addressed
+ * by subname via wm_adsp_write_ctl(), matching how
+ * wm_adsp_create_control() generates the dynamic kcontrols, instead
+ * of the hardcoded "RCV DSP1X Protection cd ..." kcontrol names that
+ * do not exist on this platform (component prefixes are SPK1..4).
+ *
+ * Stock evidence (ZUI 15.0.485 audio_cirrus_wm_adsp.ko): the stock
+ * kernel has no apply-calibration step at all.  wm_halo_init()
+ * initialises no cal fields, wm_halo_boot_work() only reads
+ * firmware coefficients into control caches, and wm_halo_event(2)
+ * only syncs controls already marked set.  Per-speaker factory
+ * calibration is written by the stock HAL
+ * (audio_extn_spkr_prot_calib_init) from
+ * /mnt/vendor/persist/audio/spk_{1..4}_{cal_r,ambient} directly to
+ * the "SPKn DSP1X protection cd CAL_R/CAL_STATUS/CAL_CHECKSUM/
+ * CAL_AMBIENT" coeff controls, setting ctl->set and ctl->cache;
+ * wm_coeff_sync_controls() below in wm_halo_event() is then the
+ * last writer before HALO_CORE_EN on every power-up.
+ *
+ * The legacy "DSP Set CAL_*" controls in this tree are used by
+ * neither the stock HAL nor mixer_paths; they only stage values
+ * in dsp->cal_*.  Only fields explicitly written through them
+ * (the *_valid flags) are pushed here, and this runs before
+ * wm_coeff_sync_controls() so a HAL-written coeff cache still
+ * wins.  Pushing seeded defaults (the old 8392/1/8393/30 table,
+ * identical for all four amps) overwrote the per-speaker
+ * firmware/HAL calibration in DSP memory whenever the HAL had
+ * not (yet) set the coeff cache.  DC_OFFSET_HOLD_TIME is likewise
+ * left at its firmware default: neither stock kernel nor stock
+ * HAL writes it on this platform.  No protection thresholds,
+ * gains or boost values are touched here.
+ */
 static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 {
 	struct snd_soc_component *component =
 		snd_soc_dapm_to_component(w->dapm);
 	struct wm_adsp *dsps = snd_soc_component_get_drvdata(component);
 	struct wm_adsp *dsp = &dsps[w->shift];
+	const char *fw_name = wm_adsp_get_fw_name(dsp);
+	__be32 val;
+	int ret;
 
-	switch (dsp->fw) {
-	case WM_ADSP_FW_CALIB:
-		adsp_warn(dsp, "Set ambient %d, only for Z Diagnostic\n",
-			  dsp->ambient);
-		if (dsp->component->name_prefix)
-			wm_adsp_k_ctl_put(dsp,
-					  "RCV DSP1X Diag Z cd CAL_AMBIENT",
-					  dsp->ambient);
-		else
-			wm_adsp_k_ctl_put(dsp, "DSP1X Diag Z cd CAL_AMBIENT",
-					  dsp->ambient);
-		break;
-	case WM_ADSP_FW_DIAG:
-		adsp_warn(dsp, "Set ambient %d, only for Diagnostic\n",
-			  dsp->ambient);
-		if (dsp->component->name_prefix)
-			wm_adsp_k_ctl_put(dsp, "RCV DSP1X Diag cd CAL_AMBIENT",
-					  dsp->ambient);
-		else
-			wm_adsp_k_ctl_put(dsp, "DSP1X Diag cd CAL_AMBIENT",
-					  dsp->ambient);
-		break;
-	case WM_ADSP_FW_SPK_PROT:
-		if (dsp->component->name_prefix) {
-			wm_adsp_k_ctl_put(dsp, "RCV DSP1X Protection cd CAL_R",
-					  dsp->cal_z);
-			wm_adsp_k_ctl_put(dsp,
-					  "RCV DSP1X Protection cd CAL_STATUS",
-					  dsp->cal_status);
-			wm_adsp_k_ctl_put(
-				dsp, "RCV DSP1X Protection cd CAL_CHECKSUM",
-				dsp->cal_chksum);
-			//hold time = 0x96
-#ifndef CONFIG_MACH_XIAOMI_PSYCHE
-			wm_adsp_k_ctl_put(
-				dsp,
-				"RCV DSP1X Protection 400a4 OFFSET_HOLD_TIME",
-				150);
-#endif
-			wm_adsp_k_ctl_get(dsp, "RCV DSP1X Protection cd CAL_R");
-			wm_adsp_k_ctl_get(dsp,
-					  "RCV DSP1X Protection cd CAL_STATUS");
-			wm_adsp_k_ctl_get(
-				dsp, "RCV DSP1X Protection cd CAL_CHECKSUM");
-			//for ultrasonic
-#if defined(CONFIG_MACH_XIAOMI_APOLLO) || defined(CONFIG_MACH_XIAOMI_CAS) ||   \
-	defined(CONFIG_MACH_XIAOMI_ALIOTH) ||                                  \
-	defined(CONFIG_MACH_XIAOMI_PSYCHE)
-			wm_adsp_k_ctl_put(
-				dsp,
-				"RCV DSP1X Protection 400a4 E_FULL_US_BYPASS",
-				1);
-			wm_adsp_k_ctl_get(
-				dsp,
-				"RCV DSP1X Protection 400a4 E_FULL_US_BYPASS");
-#endif
+	if (!strcmp(fw_name, "protection") || !strcmp(fw_name, "Protection") ||
+	    dsp->fw == WM_ADSP_FW_SPK_PROT) {
+		if (!dsp->cal_z_valid && !dsp->cal_status_valid &&
+		    !dsp->cal_chksum_valid)
+			adsp_dbg(dsp,
+				 "No explicit DSP Set calibration; keeping firmware/HAL values\n");
 
-#ifdef CONFIG_MACH_XIAOMI_PSYCHE
-			//for lrclk delay
-			wm_adsp_k_ctl_put(
-				dsp,
-				"RCV DSP1X Protection 400a4 MAX_LRCLK_DELAY",
-				0x20);
-#endif
-		} else {
-			wm_adsp_k_ctl_put(dsp, "DSP1X Protection cd CAL_R",
-					  dsp->cal_z);
-			wm_adsp_k_ctl_put(dsp, "DSP1X Protection cd CAL_STATUS",
-					  dsp->cal_status);
-			wm_adsp_k_ctl_put(dsp,
-					  "DSP1X Protection cd CAL_CHECKSUM",
-					  dsp->cal_chksum);
-#ifdef CONFIG_MACH_XIAOMI_PSYCHE
-			//for lrclk delay
-			wm_adsp_k_ctl_put(
-				dsp, "DSP1X Protection 400a4 MAX_LRCLK_DELAY",
-				0x20);
-			//hold time = 0x96
-			//wm_adsp_k_ctl_put(dsp, "DSP1X Protection 400a4 OFFSET_HOLD_TIME", 150);
-#else
-			wm_adsp_k_ctl_put(
-				dsp, "DSP1X Protection 400a4 OFFSET_HOLD_TIME",
-				150);
-#endif
-			wm_adsp_k_ctl_get(dsp, "DSP1X Protection cd CAL_R");
-			wm_adsp_k_ctl_get(dsp,
-					  "DSP1X Protection cd CAL_STATUS");
-			wm_adsp_k_ctl_get(dsp,
-					  "DSP1X Protection cd CAL_CHECKSUM");
+		/* One-time staging: clear each *_valid flag after a
+		 * successful push so a staged value is applied once,
+		 * not on every power-up; keep it on failure for retry
+		 * at the next power-up.
+		 */
+		if (dsp->cal_z_valid) {
+			val = cpu_to_be32(dsp->cal_z);
+			ret = wm_adsp_write_ctl(dsp, "CAL_R", &val,
+						sizeof(val));
+			if (ret)
+				adsp_warn(dsp, "CAL_R write failed: %d\n",
+					  ret);
+			else
+				dsp->cal_z_valid = false;
 		}
-		break;
-	default:
-		adsp_warn(dsp, "Do thing'\n");
-		break;
+
+		if (dsp->cal_status_valid) {
+			val = cpu_to_be32(dsp->cal_status);
+			ret = wm_adsp_write_ctl(dsp, "CAL_STATUS", &val,
+						sizeof(val));
+			if (ret)
+				adsp_warn(dsp,
+					  "CAL_STATUS write failed: %d\n",
+					  ret);
+			else
+				dsp->cal_status_valid = false;
+		}
+
+		if (dsp->cal_chksum_valid) {
+			val = cpu_to_be32(dsp->cal_chksum);
+			ret = wm_adsp_write_ctl(dsp, "CAL_CHECKSUM", &val,
+						sizeof(val));
+			if (ret)
+				adsp_warn(dsp,
+					  "CAL_CHECKSUM write failed: %d\n",
+					  ret);
+			else
+				dsp->cal_chksum_valid = false;
+		}
+
+	} else if (!strcmp(fw_name, "calibration") ||
+		   !strcmp(fw_name, "diag") || !strcmp(fw_name, "Diag") ||
+		   !strcmp(fw_name, "Diag Z") ||
+		   dsp->fw == WM_ADSP_FW_CALIB ||
+		   dsp->fw == WM_ADSP_FW_DIAG) {
+		if (dsp->ambient_valid) {
+			adsp_dbg(dsp, "Set ambient %d, only for Diagnostic\n",
+				 dsp->ambient);
+			val = cpu_to_be32(dsp->ambient);
+			ret = wm_adsp_write_ctl(dsp, "CAL_AMBIENT", &val,
+						sizeof(val));
+			if (ret)
+				adsp_warn(dsp,
+					  "CAL_AMBIENT write failed: %d\n",
+					  ret);
+			else
+				dsp->ambient_valid = false;
+		} else {
+			adsp_dbg(dsp,
+				 "No explicit DSP Set ambient; keeping firmware/HAL value\n");
+		}
+	} else {
+		adsp_warn(dsp,
+			  "Unknown firmware '%s' (fw=%d), skipping calibration\n",
+			  fw_name, dsp->fw);
 	}
 
 	return 0;
@@ -4748,10 +4738,13 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	dsp->tx_rate_cache =
 		kcalloc(dsp->n_tx_channels, sizeof(u8), GFP_KERNEL);
 
-	dsp->ambient = AMBIENT_DEFAULT;
-	dsp->cal_z = CAL_R_DEFAULT;
-	dsp->cal_status = CAL_STATUS_DEFAULT;
-	dsp->cal_chksum = CAL_R_DEFAULT + CAL_STATUS_DEFAULT;
+	/*
+	 * No calibration seeding here (stock wm_halo_init() does
+	 * none): dsp->cal_* stay zero and the *_valid flags false
+	 * until explicitly written via the "DSP Set ..." controls,
+	 * so wm_halo_apply_calibration() writes nothing by default
+	 * and cannot clobber firmware/HAL calibration.
+	 */
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_halo_init);

@@ -11,6 +11,8 @@
 #ifndef __CS35L41_H
 #define __CS35L41_H
 
+#include <linux/workqueue.h>
+
 struct classh_cfg {
 	bool classh_bst_override;
 	bool classh_algo_enable;
@@ -35,6 +37,11 @@ struct cs35l41_platform_data {
 	bool right_channel;
 	bool amp_gain_zc;
 	bool ng_enable;
+	bool runtime_channel_switch;
+	bool disable_wake_ctrl;
+	bool tuning_has_prefix;
+	bool fwname_use_revid;
+	bool hibernate_enable;
 	int bst_ind;
 	int bst_vctrl;
 	int bst_ipk;
@@ -68,6 +75,8 @@ struct cs35l41_private {
 	bool i2s_mode;
 	bool swire_mode;
 	bool halo_booted;
+	bool pcm_source_dsp;
+	struct work_struct restart_work;
 	bool bus_spi;
 	bool fast_switch_en;
 	bool amp_enable;
@@ -83,5 +92,6 @@ struct cs35l41_private {
 
 int cs35l41_probe(struct cs35l41_private *cs35l41,
 		  struct cs35l41_platform_data *pdata);
+void cs35l41_reset_unregister(struct cs35l41_private *cs35l41);
 int spk_id_get(struct device_node *np);
 #endif /* __CS35L41_H */

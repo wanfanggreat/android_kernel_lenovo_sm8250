@@ -97,6 +97,20 @@ struct wm_adsp {
 	int ambient;
 	int cal_status;
 	int cal_chksum;
+	/*
+	 * One-time staging flags: set only when the matching legacy
+	 * "DSP Set ..." control was explicitly written, and cleared
+	 * by wm_halo_apply_calibration() after a successful push
+	 * (kept on failure so the next power-up retries).  They must
+	 * never push zero-initialised (or any seeded default) values
+	 * to the DSP: per-speaker factory calibration arrives through
+	 * the coeff controls (stock HAL) and firmware defaults
+	 * otherwise.
+	 */
+	bool cal_z_valid;
+	bool ambient_valid;
+	bool cal_status_valid;
+	bool cal_chksum_valid;
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;
