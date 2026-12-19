@@ -45,6 +45,10 @@
 #define CS35L41_PROTECT_REL_ERR_IGN 0x00002034
 #define CS35L41_GPIO_PAD_CONTROL 0x0000242C
 #define CS35L41_JTAG_CONTROL 0x00002438
+#define CS35L41_PWRMGT_CTL 0x00002900
+#define CS35L41_WAKESRC_CTL 0x00002904
+#define CS35L41_PWRMGT_STS 0x00002908
+#define CS35L41_WR_PEND_STS_MASK 0x02
 #define CS35L41_PLL_CLK_CTRL 0x00002C04
 #define CS35L41_DSP_CLK_CTRL 0x00002C08
 #define CS35L41_GLOBAL_CLK_CTRL 0x00002C0C
@@ -103,6 +107,16 @@
 #define CS35L41_NGATE2_SRC 0x00004C64
 #define CS35L41_AMP_DIG_VOL_CTRL 0x00006000
 #define CS35L41_VPBR_CFG 0x00006404
+/* VPBR_CFG (0x6404) fields; VPBR enable lives in PWR_CTRL3. */
+#define CS35L41_VPBR_THLD1_SHIFT 0
+#define CS35L41_VPBR_MAX_ATT_SHIFT 8
+#define CS35L41_VPBR_ATK_VOL_SHIFT 12
+#define CS35L41_VPBR_ATK_RATE_SHIFT 16
+#define CS35L41_VPBR_WAIT_SHIFT 19
+#define CS35L41_VPBR_REL_RATE_SHIFT 21
+#define CS35L41_VPBR_EN_SHIFT 12
+/* VPBR flag bit in IRQ1_STATUS1/IRQ1_MASK1. */
+#define CS35L41_VPBR_FLAG_MASK 0x1000
 #define CS35L41_VBBR_CFG 0x00006408
 #define CS35L41_VPBR_STATUS 0x0000640C
 #define CS35L41_VBBR_STATUS 0x00006410
@@ -762,6 +776,7 @@ enum cs35l41_cspl_mboxstate {
 	CSPL_MBOX_STS_RUNNING = 0,
 	CSPL_MBOX_STS_PAUSED = 1,
 	CSPL_MBOX_STS_RDY_FOR_REINIT = 2,
+	CSPL_MBOX_STS_HIBERNATE = 3,
 };
 
 enum cs35l41_cspl_mboxcmd {
@@ -770,6 +785,8 @@ enum cs35l41_cspl_mboxcmd {
 	CSPL_MBOX_CMD_RESUME = 2,
 	CSPL_MBOX_CMD_REINIT = 3,
 	CSPL_MBOX_CMD_STOP_PRE_REINIT = 4,
+	CSPL_MBOX_CMD_HIBERNATE = 5,
+	CSPL_MBOX_CMD_OUT_OF_HIBERNATE = 6,
 	CSPL_MBOX_CMD_UNKNOWN_CMD = -1,
 	CSPL_MBOX_CMD_INVALID_SEQUENCE = -2,
 };
@@ -788,5 +805,25 @@ enum cs35l41_cspl_st {
 	CSPL_ST_REINITING = 3,
 	CSPL_ST_DIAGNOSING = 6,
 };
+
+/*
+ * Hibernate state, mirroring stock cs35l41_hibernate_state
+ * (audio_cirrus_cs35l41.ko probe/dsp_power_ev/hibernate_work):
+ * AWAKE = running normally, STANDBY = hibernated (cache-only),
+ * NOT_LOADED = hibernate-capable but DSP power is down,
+ * INCOMPATIBLE = hibernate disabled (no DT enable, non-B2 chip,
+ * or workqueue unavailable).  Only B2 + cirrus,hibernate-enable
+ * leaves INCOMPATIBLE, as in stock probe.
+ */
+enum cs35l41_hibernate_state {
+	CS35L41_HIBERNATE_AWAKE = 0,
+	CS35L41_HIBERNATE_STANDBY = 1,
+	CS35L41_HIBERNATE_NOT_LOADED = 2,
+	CS35L41_HIBERNATE_INCOMPATIBLE = 3,
+};
+
+struct cs35l41_private;
+int cs35l41_suspend(struct cs35l41_private *cs35l41);
+int cs35l41_resume(struct cs35l41_private *cs35l41);
 
 #endif /*__CS35L41_H__*/

@@ -21,6 +21,7 @@
 #include <linux/regmap.h>
 #include <linux/gpio.h>
 #include <linux/spi/spi.h>
+#include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 
 #include "wm_adsp.h"
@@ -85,6 +86,10 @@ static int cs35l41_spi_remove(struct spi_device *spi)
 	struct cs35l41_private *cs35l41 = spi_get_drvdata(spi);
 
 	cancel_work_sync(&cs35l41->restart_work);
+	cancel_delayed_work_sync(&cs35l41->hibernate_work);
+	if (cs35l41->hibernate_wq)
+		destroy_workqueue(cs35l41->hibernate_wq);
+	mutex_destroy(&cs35l41->hb_lock);
 	cs35l41_reset_unregister(cs35l41);
 	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0xFFFFFFFF);
 	wm_adsp2_remove(&cs35l41->dsp);
@@ -92,6 +97,27 @@ static int cs35l41_spi_remove(struct spi_device *spi)
 	snd_soc_unregister_component(cs35l41->dev);
 	return 0;
 }
+
+static int cs35l41_spi_suspend(struct device *dev)
+{
+	struct cs35l41_private *cs35l41 =
+		spi_get_drvdata(to_spi_device(dev));
+
+	return cs35l41_suspend(cs35l41);
+}
+
+static int cs35l41_spi_resume(struct device *dev)
+{
+	struct cs35l41_private *cs35l41 =
+		spi_get_drvdata(to_spi_device(dev));
+
+	return cs35l41_resume(cs35l41);
+}
+
+static const struct dev_pm_ops cs35l41_spi_pm = {
+	.suspend = cs35l41_spi_suspend,
+	.resume = cs35l41_spi_resume,
+};
 
 static const struct of_device_id cs35l41_of_match[] = {
 	{ .compatible = "cirrus,cs35l40" },
@@ -104,6 +130,7 @@ static struct spi_driver cs35l41_spi_driver = {
 	.driver = {
 		.name		= "cs35l41",
 		.of_match_table = cs35l41_of_match,
+		.pm = &cs35l41_spi_pm,
 	},
 	.id_table	= cs35l41_id_spi,
 	.probe		= cs35l41_spi_probe,
