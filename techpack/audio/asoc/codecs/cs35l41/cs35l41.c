@@ -276,7 +276,6 @@ static int cs35l41_halo_booted_put(struct snd_kcontrol *kcontrol,
 
 static struct cs35l41_private *
 cs35l41_reset_registry[CS35L41_MAX_RESET_INSTANCES];
-static int cs35l41_reset_registry_gpio[CS35L41_MAX_RESET_INSTANCES];
 static DEFINE_MUTEX(cs35l41_reset_lock);
 
 static int cs35l41_reset_gpio_number(struct cs35l41_private *cs35l41)
@@ -298,11 +297,9 @@ static void cs35l41_reset_register(struct cs35l41_private *cs35l41)
 			break;
 		if (!cs35l41_reset_registry[i]) {
 			cs35l41_reset_registry[i] = cs35l41;
-			cs35l41_reset_registry_gpio[i] =
-				cs35l41_reset_gpio_number(cs35l41);
 			dev_info(cs35l41->dev,
 				 "Registered for shared-reset group (gpio=%d)\n",
-				 cs35l41_reset_registry_gpio[i]);
+				 cs35l41_reset_gpio_number(cs35l41));
 			break;
 		}
 	}
@@ -321,7 +318,6 @@ void cs35l41_reset_unregister(struct cs35l41_private *cs35l41)
 	for (i = 0; i < CS35L41_MAX_RESET_INSTANCES; i++) {
 		if (cs35l41_reset_registry[i] == cs35l41) {
 			cs35l41_reset_registry[i] = NULL;
-			cs35l41_reset_registry_gpio[i] = -ENOENT;
 			break;
 		}
 	}
@@ -390,10 +386,23 @@ out:
  * not registered yet), the states are still cleared -- the next
  * DSP1 power-up reloads firmware -- and -ENODEV is returned.
  * With no DT reset-gpios the group is just the requesting amp.
+ *
+ * Lock ordering contract: cs35l41_reset_lock is always taken
+ * first and each member's dsp.pwr_lock is then taken alone --
+ * never nested across members -- so the order is strictly
+ * reset_lock -> pwr_lock.  No path takes reset_lock while
+ * holding a pwr_lock (wm_halo_event()/coeff controls take
+ * pwr_lock only), so this cannot deadlock against a concurrent
+ * DSP power event.  Remove is also safe: it cancels
+ * restart_work synchronously before cs35l41_reset_unregister(),
+ * and never takes pwr_lock, so a member lock cannot be taken
+ * on a freed instance and cancel cannot wait on a lock held
+ * across an unregister.
  */
 static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 {
 	struct cs35l41_private *group[CS35L41_MAX_RESET_INSTANCES + 1];
+	struct cs35l41_private *pulse_owner = NULL;
 	struct gpio_desc *reset_gpio = NULL;
 	int gpio_num, n = 0, i, ret = 0, member_ret;
 
@@ -424,6 +433,7 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 	for (i = 0; i < n; i++) {
 		if (group[i]->reset_gpio) {
 			reset_gpio = group[i]->reset_gpio;
+			pulse_owner = group[i];
 			break;
 		}
 	}
@@ -434,6 +444,12 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 
 	for (i = 0; i < n; i++) {
 		struct cs35l41_private *member = group[i];
+
+		/* One member's pwr_lock at a time (see locking
+		 * contract above): state clearing and cache-only
+		 * entry must not race wm_halo_event() for this dsp.
+		 */
+		mutex_lock(&member->dsp.pwr_lock);
 
 		if (member->irq > 0)
 			disable_irq(member->irq);
@@ -446,13 +462,22 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 			regcache_cache_only(member->regmap, true);
 			regcache_mark_dirty(member->regmap);
 		}
+
+		mutex_unlock(&member->dsp.pwr_lock);
 	}
 
 	if (reset_gpio) {
+		/* Single shared pulse, under the owner's pwr_lock
+		 * alone.  Every member was already prepared above
+		 * (state cleared, cache-only), so the pulse cannot
+		 * leave a member believing it is still booted.
+		 */
+		mutex_lock(&pulse_owner->dsp.pwr_lock);
 		gpiod_set_value_cansleep(reset_gpio, 0);
 		usleep_range(2000, 2100);
 		gpiod_set_value_cansleep(reset_gpio, 1);
 		usleep_range(2000, 2100);
+		mutex_unlock(&pulse_owner->dsp.pwr_lock);
 	} else {
 		dev_warn(cs35l41->dev,
 			"No reset GPIO owner in group; cleared %d instance(s)\n",
@@ -464,8 +489,16 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 		for (i = 0; i < n; i++) {
 			struct cs35l41_private *member = group[i];
 
+			/* Restore this member under its own pwr_lock,
+			 * released before moving to the next member.
+			 * The sleeps in the restore tail therefore run
+			 * under this member's pwr_lock, as firmware
+			 * loading already does in boot_work.
+			 */
+			mutex_lock(&member->dsp.pwr_lock);
 			regcache_cache_only(member->regmap, false);
 			member_ret = cs35l41_amp_reset_member_restore(member);
+			mutex_unlock(&member->dsp.pwr_lock);
 			if (member_ret && !ret)
 				ret = member_ret;
 		}

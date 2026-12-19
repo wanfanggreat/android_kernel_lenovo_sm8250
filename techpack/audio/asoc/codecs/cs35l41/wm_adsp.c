@@ -1004,6 +1004,11 @@ static int wm_adsp_cal_z_put(struct snd_kcontrol *kcontrol,
 
 	dsp->cal_z = ucontrol->value.enumerated.item[0];
 	dsp->cal_z_valid = true;
+	/* Writing CAL_Z also stages the derived checksum
+	 * (CAL_R + 1, the stock HAL rule) for the same one-time
+	 * push: a CAL_Z write authorises the CAL_CHECKSUM staging
+	 * even without an explicit CAL_CHKSUM write.
+	 */
 	dsp->cal_chksum = dsp->cal_z + CAL_STATUS_DEFAULT;
 	dsp->cal_chksum_valid = true;
 
@@ -4393,6 +4398,11 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 			adsp_dbg(dsp,
 				 "No explicit DSP Set calibration; keeping firmware/HAL values\n");
 
+		/* One-time staging: clear each *_valid flag after a
+		 * successful push so a staged value is applied once,
+		 * not on every power-up; keep it on failure for retry
+		 * at the next power-up.
+		 */
 		if (dsp->cal_z_valid) {
 			val = cpu_to_be32(dsp->cal_z);
 			ret = wm_adsp_write_ctl(dsp, "CAL_R", &val,
@@ -4400,6 +4410,8 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 			if (ret)
 				adsp_warn(dsp, "CAL_R write failed: %d\n",
 					  ret);
+			else
+				dsp->cal_z_valid = false;
 		}
 
 		if (dsp->cal_status_valid) {
@@ -4410,6 +4422,8 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 				adsp_warn(dsp,
 					  "CAL_STATUS write failed: %d\n",
 					  ret);
+			else
+				dsp->cal_status_valid = false;
 		}
 
 		if (dsp->cal_chksum_valid) {
@@ -4420,6 +4434,8 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 				adsp_warn(dsp,
 					  "CAL_CHECKSUM write failed: %d\n",
 					  ret);
+			else
+				dsp->cal_chksum_valid = false;
 		}
 
 	} else if (!strcmp(fw_name, "calibration") ||
@@ -4437,6 +4453,8 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 				adsp_warn(dsp,
 					  "CAL_AMBIENT write failed: %d\n",
 					  ret);
+			else
+				dsp->ambient_valid = false;
 		} else {
 			adsp_dbg(dsp,
 				 "No explicit DSP Set ambient; keeping firmware/HAL value\n");
