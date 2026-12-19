@@ -272,7 +272,7 @@ static DEFINE_MUTEX(cs35l41_reset_lock);
 static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 {
 	int ret = 0, attempt, timeout;
-	unsigned int val;
+	unsigned int val = 0;
 
 	dev_info(cs35l41->dev,
 		 "AMP reset requested (halo_booted=%d running=%d)\n",
