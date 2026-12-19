@@ -251,53 +251,97 @@ static int cs35l41_halo_booted_put(struct snd_kcontrol *kcontrol,
 }
 
 /*
- * Serialise resets across the four amps: all four CS35L41s share the
- * same reset GPIO (GPIO131), so pulsing it for one amp resets all of
- * them.  Only the amp that obtained the GPIO descriptor in probe
- * (-EBUSY "shared reset" for the others) can pulse it.
+ * Registry of probed CS35L41 instances, used to handle a reset
+ * GPIO shared by several amps.  On this platform all four amps
+ * share one reset line (DT reset-gpios, GPIO131), so pulsing it
+ * for one amp resets every chip.  Instances register at the end
+ * of a successful probe and unregister on remove.
+ *
+ * Stock behaviour, for contrast: stock probe takes the GPIO with
+ * devm_gpiod_get_optional() (-EBUSY, "shared reset", for every amp
+ * but the first) and stock cs35l41_amp_reset() then only acts on
+ * the requesting instance: a non-owner does nothing at all
+ * ("Reset GPIO is not configured"), and the owner pulses the line
+ * and clears only its own halo_booted, leaving the other chips
+ * reset in hardware but still marked booted in software.  That
+ * stale state is the batch49 permanent-mute failure mode.
+ *
+ * This group handling is a deliberate local deviation for the
+ * four-amp shared-reset layout.  Sharing is detected from DT
+ * (instances whose reset-gpios resolves to the same GPIO number),
+ * never from a hard-coded GPIO number, so devices with private
+ * reset GPIOs keep the single-instance behaviour below.
  */
+#define CS35L41_MAX_RESET_INSTANCES 16
+
+static struct cs35l41_private *
+cs35l41_reset_registry[CS35L41_MAX_RESET_INSTANCES];
+static int cs35l41_reset_registry_gpio[CS35L41_MAX_RESET_INSTANCES];
 static DEFINE_MUTEX(cs35l41_reset_lock);
 
+static int cs35l41_reset_gpio_number(struct cs35l41_private *cs35l41)
+{
+	if (!cs35l41->dev || !cs35l41->dev->of_node)
+		return -ENOENT;
+
+	return of_get_named_gpio(cs35l41->dev->of_node,
+				 "reset-gpios", 0);
+}
+
+static void cs35l41_reset_register(struct cs35l41_private *cs35l41)
+{
+	int i;
+
+	mutex_lock(&cs35l41_reset_lock);
+	for (i = 0; i < CS35L41_MAX_RESET_INSTANCES; i++) {
+		if (cs35l41_reset_registry[i] == cs35l41)
+			break;
+		if (!cs35l41_reset_registry[i]) {
+			cs35l41_reset_registry[i] = cs35l41;
+			cs35l41_reset_registry_gpio[i] =
+				cs35l41_reset_gpio_number(cs35l41);
+			dev_info(cs35l41->dev,
+				 "Registered for shared-reset group (gpio=%d)\n",
+				 cs35l41_reset_registry_gpio[i]);
+			break;
+		}
+	}
+	mutex_unlock(&cs35l41_reset_lock);
+
+	if (i == CS35L41_MAX_RESET_INSTANCES)
+		dev_warn(cs35l41->dev,
+			 "Shared-reset registry full; group reset limited\n");
+}
+
+void cs35l41_reset_unregister(struct cs35l41_private *cs35l41)
+{
+	int i;
+
+	mutex_lock(&cs35l41_reset_lock);
+	for (i = 0; i < CS35L41_MAX_RESET_INSTANCES; i++) {
+		if (cs35l41_reset_registry[i] == cs35l41) {
+			cs35l41_reset_registry[i] = NULL;
+			cs35l41_reset_registry_gpio[i] = -ENOENT;
+			break;
+		}
+	}
+	mutex_unlock(&cs35l41_reset_lock);
+}
+
 /*
- * Bounded amp reset (stock cs35l41_amp_reset sequence): clear
- * halo_booted, pulse the reset GPIO, wait for OTP_BOOT_DONE, sync the
- * register cache and re-apply the DSP clock/core-control steps, with
- * at most 5 restore attempts.  The stock cs35l41_restore() body
- * (errata patches + OTP unpack + pdata reapply) is not ported; the
- * attempts here are regcache_sync() only, and the firmware is
- * reloaded lazily on the next DSP1 power-up (halo_booted==false makes
- * cs35l41_dsp_power_ev queue boot_work again).  If this amp does not
- * own the shared reset GPIO we can only clear halo_booted.
+ * Per-instance tail of the stock cs35l41_amp_reset() sequence:
+ * wait for OTP_BOOT_DONE, sync the register cache, re-apply the
+ * DSP clock/core-control steps, then at most 5 restore attempts
+ * (stock attempts cs35l41_restore(); its errata/OTP/pdata body is
+ * not ported here, so attempts are regcache_sync() retries, as
+ * before).  Firmware is reloaded lazily on the next DSP1 power-up
+ * because halo_booted was cleared for every group member.
  */
-static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
+static int cs35l41_amp_reset_member_restore(
+	struct cs35l41_private *cs35l41)
 {
 	int ret = 0, attempt, timeout;
 	unsigned int val = 0;
-
-	dev_info(cs35l41->dev,
-		 "AMP reset requested (halo_booted=%d running=%d)\n",
-		 cs35l41->halo_booted, cs35l41->dsp.running);
-
-	if (!cs35l41->reset_gpio) {
-		dev_warn(cs35l41->dev,
-			 "reset GPIO not owned by this amp (shared reset), clearing halo_booted only\n");
-		cs35l41->halo_booted = false;
-		return -ENODEV;
-	}
-
-	mutex_lock(&cs35l41_reset_lock);
-
-	if (cs35l41->irq > 0)
-		disable_irq(cs35l41->irq);
-
-	cs35l41->halo_booted = false;
-	regcache_cache_only(cs35l41->regmap, true);
-	regcache_mark_dirty(cs35l41->regmap);
-	gpiod_set_value_cansleep(cs35l41->reset_gpio, 0);
-	usleep_range(2000, 2100);
-	gpiod_set_value_cansleep(cs35l41->reset_gpio, 1);
-	usleep_range(2000, 2100);
-	regcache_cache_only(cs35l41->regmap, false);
 
 	timeout = 100;
 	do {
@@ -313,27 +357,130 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 	} while (!(val & CS35L41_OTP_BOOT_DONE));
 
 	regcache_sync(cs35l41->regmap);
-	regmap_update_bits(cs35l41->regmap, CS35L41_DSP_CLK_CTRL, 0x3, 0x2);
-	regmap_update_bits(cs35l41->regmap, CS35L41_DSP1_CCM_CORE_CTRL,
-			   0x200, 0x200);
-	regmap_update_bits(cs35l41->regmap, CS35L41_DSP_CLK_CTRL, 0x3, 0x3);
+	regmap_update_bits(cs35l41->regmap, CS35L41_DSP_CLK_CTRL,
+			   0x3, 0x2);
+	regmap_update_bits(cs35l41->regmap,
+			   CS35L41_DSP1_CCM_CORE_CTRL, 0x200, 0x200);
+	regmap_update_bits(cs35l41->regmap, CS35L41_DSP_CLK_CTRL,
+			   0x3, 0x3);
 
 	for (attempt = 1; attempt <= 5; attempt++) {
 		ret = regcache_sync(cs35l41->regmap);
 		usleep_range(4000, 5000);
-		dev_info(cs35l41->dev, "cs35l41_restore attempt %d ret %d\n",
+		dev_info(cs35l41->dev,
+			 "cs35l41_restore attempt %d ret %d\n",
 			 attempt, ret);
 		if (!ret)
 			break;
 	}
 
 out:
-	if (cs35l41->irq > 0)
-		enable_irq(cs35l41->irq);
+	return ret;
+}
+
+/*
+ * Serialised group amp reset.  Any group member may request the
+ * reset; the whole operation runs under cs35l41_reset_lock, all
+ * members are prepared together, the shared line is pulsed
+ * exactly once by the member that owns the GPIO descriptor, and
+ * OTP/regcache handling then runs per member.  Every member's
+ * halo_booted/dsp state is cleared up front, so no instance can
+ * be left believing it is still booted after the shared pulse.
+ * If no group member owns the line (owner probe failed or has
+ * not registered yet), the states are still cleared -- the next
+ * DSP1 power-up reloads firmware -- and -ENODEV is returned.
+ * With no DT reset-gpios the group is just the requesting amp.
+ */
+static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
+{
+	struct cs35l41_private *group[CS35L41_MAX_RESET_INSTANCES + 1];
+	struct gpio_desc *reset_gpio = NULL;
+	int gpio_num, n = 0, i, ret = 0, member_ret;
+
+	gpio_num = cs35l41_reset_gpio_number(cs35l41);
+
+	dev_info(cs35l41->dev,
+		 "AMP reset requested (halo_booted=%d running=%d gpio=%d)\n",
+		 cs35l41->halo_booted, cs35l41->dsp.running, gpio_num);
+
+	mutex_lock(&cs35l41_reset_lock);
+
+	group[n++] = cs35l41;
+	if (gpio_num >= 0) {
+		for (i = 0; i < CS35L41_MAX_RESET_INSTANCES; i++) {
+			struct cs35l41_private *member =
+				cs35l41_reset_registry[i];
+
+			if (!member || member == cs35l41)
+				continue;
+			/* Recompute at reset time rather than trusting
+			 * the registration-time value.
+			 */
+			if (cs35l41_reset_gpio_number(member) == gpio_num)
+				group[n++] = member;
+		}
+	}
+
+	for (i = 0; i < n; i++) {
+		if (group[i]->reset_gpio) {
+			reset_gpio = group[i]->reset_gpio;
+			break;
+		}
+	}
+
+	dev_info(cs35l41->dev,
+		 "AMP reset group size=%d pulse_owner=%d\n",
+		 n, reset_gpio != NULL);
+
+	for (i = 0; i < n; i++) {
+		struct cs35l41_private *member = group[i];
+
+		if (member->irq > 0)
+			disable_irq(member->irq);
+
+		member->halo_booted = false;
+		member->dsp.booted = false;
+		member->dsp.running = false;
+
+		if (reset_gpio) {
+			regcache_cache_only(member->regmap, true);
+			regcache_mark_dirty(member->regmap);
+		}
+	}
+
+	if (reset_gpio) {
+		gpiod_set_value_cansleep(reset_gpio, 0);
+		usleep_range(2000, 2100);
+		gpiod_set_value_cansleep(reset_gpio, 1);
+		usleep_range(2000, 2100);
+	} else {
+		dev_warn(cs35l41->dev,
+			"No reset GPIO owner in group; cleared %d instance(s)\n",
+			 n);
+		ret = -ENODEV;
+	}
+
+	if (reset_gpio) {
+		for (i = 0; i < n; i++) {
+			struct cs35l41_private *member = group[i];
+
+			regcache_cache_only(member->regmap, false);
+			member_ret = cs35l41_amp_reset_member_restore(member);
+			if (member_ret && !ret)
+				ret = member_ret;
+		}
+	}
+
+	for (i = 0; i < n; i++) {
+		if (group[i]->irq > 0)
+			enable_irq(group[i]->irq);
+	}
+
 	mutex_unlock(&cs35l41_reset_lock);
 
-	dev_info(cs35l41->dev, "AMP reset done ret=%d halo_booted=%d\n",
-		 ret, cs35l41->halo_booted);
+	dev_info(cs35l41->dev,
+		 "AMP reset done ret=%d group=%d halo_booted=%d\n",
+		 ret, n, cs35l41->halo_booted);
 	return ret;
 }
 
@@ -2747,6 +2894,9 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 
 	dev_info(cs35l41->dev, "Cirrus Logic CS35L41 (%x), Revision: %02X\n",
 		 regid, reg_revid);
+
+	/* Register last, after successful probe, for shared-reset grouping. */
+	cs35l41_reset_register(cs35l41);
 
 	return 0;
 
