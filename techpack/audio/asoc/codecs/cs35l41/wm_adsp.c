@@ -429,17 +429,11 @@
  */
 #define HALO_STREAM_ARB_MSTR_SEL_DEFAULT 0xfc
 
-static const unsigned int halo_mpu_access[18] = {
-	HALO_MPU_WINDOW_ACCESS_0, HALO_MPU_XREG_ACCESS_0,
-	HALO_MPU_YREG_ACCESS_0,	  HALO_MPU_XMEM_ACCESS_1,
-	HALO_MPU_YMEM_ACCESS_1,	  HALO_MPU_WINDOW_ACCESS_1,
-	HALO_MPU_XREG_ACCESS_1,	  HALO_MPU_YREG_ACCESS_1,
-	HALO_MPU_XMEM_ACCESS_2,	  HALO_MPU_YMEM_ACCESS_2,
-	HALO_MPU_WINDOW_ACCESS_2, HALO_MPU_XREG_ACCESS_2,
-	HALO_MPU_YREG_ACCESS_2,	  HALO_MPU_XMEM_ACCESS_3,
-	HALO_MPU_YMEM_ACCESS_3,	  HALO_MPU_WINDOW_ACCESS_3,
-	HALO_MPU_XREG_ACCESS_3,	  HALO_MPU_YREG_ACCESS_3,
-};
+/* HALO MPU bank access registers are configured by the fixed 23-entry
+ * sequence in wm_halo_configure_mpu() (recovered from the stock
+ * audio_cirrus_wm_adsp.ko wm_halo_event); the old halo_mpu_access[]
+ * dynamic table is no longer used.
+ */
 
 struct wm_adsp_buf {
 	struct list_head list;
@@ -3702,107 +3696,54 @@ error:
 	return ret;
 }
 
+/*
+ * Configure the HALO MPU with the fixed 23-entry sequence used by the
+ * stock driver (wm_halo_event event 2 in audio_cirrus_wm_adsp.ko,
+ * recovered by disassembly): unlock HALO_MPU_LOCK_CONFIG with
+ * 0x5555/0xaaaa, write XMEM/YMEM access of every bank with 0xffffffff,
+ * WINDOW/XREG/YREG access with lock_cfg, then lock with 0.  In the
+ * stock image the delay_us word of the 0xffffffff entries is also
+ * 0xffffffff (the stock multi-write path ignores it); we set delay 0
+ * explicitly so the sequence is also safe on the per-register path.
+ * lock_cfg follows the old dynamic implementation:
+ * (dsp->unlock_all) ? 0xffffffff : 0.
+ */
 static int wm_halo_configure_mpu(struct wm_adsp *dsp)
 {
 	struct regmap *regmap = dsp->regmap;
-	int i = 0, len = 0, ret;
-	unsigned int sysinfo_base = dsp->base_sysinfo, dsp_base = dsp->base;
-	unsigned int xm_sz, xm_bank_sz, ym_sz, ym_bank_sz;
-	unsigned int xm_acc_cfg, ym_acc_cfg;
-	unsigned int lock_cfg;
+	unsigned int base = dsp->base;
+	unsigned int lock_cfg = (dsp->unlock_all) ? 0xFFFFFFFF : 0;
+	struct reg_sequence regs[] = {
+		{ base + HALO_MPU_LOCK_CONFIG, HALO_MPU_UNLOCK_CODE_0, 0 },
+		{ base + HALO_MPU_LOCK_CONFIG, HALO_MPU_UNLOCK_CODE_1, 0 },
+		{ base + HALO_MPU_XMEM_ACCESS_0, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_YMEM_ACCESS_0, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_WINDOW_ACCESS_0, lock_cfg, 0 },
+		{ base + HALO_MPU_XREG_ACCESS_0, lock_cfg, 0 },
+		{ base + HALO_MPU_YREG_ACCESS_0, lock_cfg, 0 },
+		{ base + HALO_MPU_XMEM_ACCESS_1, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_YMEM_ACCESS_1, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_WINDOW_ACCESS_1, lock_cfg, 0 },
+		{ base + HALO_MPU_XREG_ACCESS_1, lock_cfg, 0 },
+		{ base + HALO_MPU_YREG_ACCESS_1, lock_cfg, 0 },
+		{ base + HALO_MPU_XMEM_ACCESS_2, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_YMEM_ACCESS_2, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_WINDOW_ACCESS_2, lock_cfg, 0 },
+		{ base + HALO_MPU_XREG_ACCESS_2, lock_cfg, 0 },
+		{ base + HALO_MPU_YREG_ACCESS_2, lock_cfg, 0 },
+		{ base + HALO_MPU_XMEM_ACCESS_3, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_YMEM_ACCESS_3, 0xFFFFFFFF, 0 },
+		{ base + HALO_MPU_WINDOW_ACCESS_3, lock_cfg, 0 },
+		{ base + HALO_MPU_XREG_ACCESS_3, lock_cfg, 0 },
+		{ base + HALO_MPU_YREG_ACCESS_3, lock_cfg, 0 },
+		{ base + HALO_MPU_LOCK_CONFIG, 0, 0 },
+	};
+	int ret;
 
-	ret = regmap_read(regmap, sysinfo_base + HALO_SYS_INFO_XM_BANK_SIZE,
-			  &xm_bank_sz);
-	if (ret) {
-		adsp_err(dsp, "Failed to read XM bank size.\n");
-		goto err;
-	}
-
-	if (!xm_bank_sz) {
-		adsp_err(dsp, "Failed to configure MPU (XM_BANK_SIZE = 0)\n");
-		goto err;
-	}
-
-	ret = regmap_read(regmap, sysinfo_base + HALO_SYS_INFO_YM_BANK_SIZE,
-			  &ym_bank_sz);
-	if (ret) {
-		adsp_err(dsp, "Failed to read YM bank size.\n");
-		goto err;
-	}
-
-	if (!ym_bank_sz) {
-		adsp_err(dsp, "Failed to configure MPU (YM_BANK_SIZE = 0)\n");
-		goto err;
-	}
-
-	ret = regmap_read(regmap, sysinfo_base + HALO_SYS_INFO_XM_SRAM_SIZE,
-			  &xm_sz);
-	if (ret) {
-		adsp_err(dsp, "Failed to read XM size.\n");
-		goto err;
-	}
-
-	ret = regmap_read(regmap, sysinfo_base + HALO_SYS_INFO_YM_SRAM_SIZE,
-			  &ym_sz);
-	if (ret) {
-		adsp_err(dsp, "Failed to read YM size.\n");
-		goto err;
-	}
-
-	adsp_dbg(
-		dsp,
-		"XM size 0x%x XM bank size 0x%x YM size 0x%x YM bank size 0x%x\n",
-		xm_sz, xm_bank_sz, ym_sz, ym_bank_sz);
-
-	/* calculate amount of banks to unlock */
-	xm_acc_cfg = (1 << (xm_sz / xm_bank_sz)) - 1;
-	ym_acc_cfg = (1 << (ym_sz / ym_bank_sz)) - 1;
-
-	/* unlock MPU */
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_LOCK_CONFIG,
-			   HALO_MPU_UNLOCK_CODE_0);
-	if (ret) {
-		adsp_err(dsp, "Error while unlocking MPU: %d\n", ret);
-		goto err;
-	}
-
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_LOCK_CONFIG,
-			   HALO_MPU_UNLOCK_CODE_1);
-	if (ret) {
-		adsp_err(dsp, "Error while unlocking MPU: %d\n", ret);
-		goto err;
-	}
-
-	adsp_dbg(dsp, "Unlocking XM (cfg: %x) and YM (cfg: %x)", xm_acc_cfg,
-		 ym_acc_cfg);
-
-	/* unlock XMEM and YMEM */
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_XMEM_ACCESS_0,
-			   xm_acc_cfg);
+	ret = regmap_multi_reg_write(regmap, regs, ARRAY_SIZE(regs));
 	if (ret)
-		goto err;
+		adsp_err(dsp, "Error configuring MPU: %d\n", ret);
 
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_YMEM_ACCESS_0,
-			   ym_acc_cfg);
-	if (ret)
-		goto err;
-
-	len = sizeof(halo_mpu_access) / sizeof(halo_mpu_access[0]);
-	/* configure all other banks */
-	lock_cfg = (dsp->unlock_all) ? 0xFFFFFFFF : 0;
-	for (i = 0; i < len; i++) { /* TODO: think if can be done without LUT */
-		ret = regmap_write(regmap, dsp_base + halo_mpu_access[i],
-				   lock_cfg);
-		if (ret)
-			goto err;
-	}
-
-	/* lock MPU */
-	ret = regmap_write(regmap, dsp_base + HALO_MPU_LOCK_CONFIG, 0);
-	if (ret)
-		adsp_err(dsp, "Error while locking MPU: %d\n", ret);
-
-err:
 	return ret;
 }
 
@@ -4191,6 +4132,22 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 			ret = -EIO;
 			goto err;
 		}
+
+		/*
+		 * Release the HALO core from reset (stock wm_halo_event
+		 * event 2).  This must happen after boot_work has loaded
+		 * the firmware and before controls are synced / the MPU
+		 * is configured / HALO_CORE_EN is set; on failure the err
+		 * path below clears HALO_CORE_EN again.
+		 */
+		ret = regmap_update_bits(dsp->regmap,
+					 dsp->base + HALO_CCM_CORE_CONTROL,
+					 HALO_CORE_RESET, HALO_CORE_RESET);
+		if (ret != 0) {
+			adsp_err(dsp, "Error while resetting core: %d\n", ret);
+			goto err;
+		}
+
 		wm_halo_apply_calibration(w);
 
 		/* Sync set controls */
@@ -4247,10 +4204,35 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		}
 
 		dsp->running = true;
+		adsp_info(dsp, "HALO core started (fw=%d, running=1)\n",
+			  dsp->fw);
 
 		mutex_unlock(&dsp->pwr_lock);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
+		/*
+		 * Stock wm_halo_event event 4 first walks enabled acked
+		 * controls and sends them event 1.  The shipped
+		 * spk-prot/spk-diag wmfw files contain no 0x1000/0x1001
+		 * controls (all 56 are bytes type), so this is normally
+		 * a no-op safety net; keep it for firmware variants.
+		 */
+		{
+			struct wm_coeff_ctl *ctl;
+			int r;
+
+			list_for_each_entry(ctl, &dsp->ctl_list, list) {
+				if (ctl->type != WMFW_CTL_TYPE_ACKED)
+					continue;
+				if (!ctl->enabled)
+					continue;
+				r = wm_coeff_write_acked_control(ctl, 1);
+				if (r)
+					adsp_warn(dsp,
+						  "Failed to send 0x%x event to alg 0x%x (%d)\n",
+						  1, ctl->alg_region.alg, r);
+			}
+		}
 		/* Tell the firmware to cleanup */
 		wm_adsp_signal_event_controls(dsp, WM_ADSP_FW_EVENT_SHUTDOWN);
 		/* manually stop dsp watch-dog */
