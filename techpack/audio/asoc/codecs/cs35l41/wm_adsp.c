@@ -4832,6 +4832,10 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	/* R4.6: default keeps the R4.5 pre-RESUME MBOX_8 write; HAL may
 	 * clear this via the DSP Debug W1 Prewrite control. */
 	dsp->w1_prewrite = true;
+	/* R4.6: default keeps the R4.5 wait-timeout behaviour (send
+	 * nothing); HAL may set this via the DSP Debug None Handshake
+	 * control. */
+	dsp->none_handshake = false;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_halo_init);

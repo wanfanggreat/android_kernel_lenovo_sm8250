@@ -120,6 +120,11 @@ struct wm_adsp {
 	 * cs35l41_dsp_load_ev (default, R4.5 behaviour), 0 = skip it
 	 * (stock writes that mailbox only after the handshake). */
 	bool w1_prewrite;
+	/* R4.6 debug switch: 1 = send one stock-style CSPL_MBOX_CMD_NONE
+	 * handshake when cs35l41_cspl_wait_ready times out with a pure
+	 * timeout (no bus error during the waits); 0 = R4.5 (send
+	 * nothing, return the error). */
+	bool none_handshake;
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;

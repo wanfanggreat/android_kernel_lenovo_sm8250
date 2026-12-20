@@ -101,7 +101,8 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 					int clk_id, int source,
 					unsigned int freq, int dir);
 static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
-				   enum cs35l41_cspl_mboxcmd cmd, bool cold_start);
+				   enum cs35l41_cspl_mboxcmd cmd, bool cold_start,
+				   bool allow_none);
 static int cs35l41_restore(struct cs35l41_private *cs35l41);
 static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41);
 static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41);
@@ -184,21 +185,27 @@ cs35l41_cspl_cmd_for_status[CSPL_MBOX_STS_RDY_FOR_REINIT + 1] = {
  * context only (never IRQ or mixer-get paths).
  */
 static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
-				unsigned int *sts_out, unsigned int *polls_out)
+				unsigned int *sts_out, unsigned int *polls_out,
+				int *first_ret_out)
 {
 	unsigned int sts;
 	int ret = 0;
+	int first_ret = 0;
 	int i;
 
 	*sts_out = 0xFFFFFFFF;
 	for (i = 0; i < 100; i++) {
 		ret = regmap_read(cs35l41->regmap, CS35L41_CSPL_MBOX_STS,
 					&sts);
+		if (ret < 0 && !first_ret)
+			first_ret = ret;
 		if (ret == 0) {
 			*sts_out = sts;
 			if (sts <= CSPL_MBOX_STS_RDY_FOR_REINIT) {
 				if (polls_out)
 					*polls_out = i + 1;
+				if (first_ret_out)
+					*first_ret_out = first_ret;
 				if (i > 0)
 					dev_info(cs35l41->dev,
 						"CSPL STS ready after %u polls (cycle %u): sts=0x%x\n",
@@ -224,11 +231,12 @@ static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
 		pll_ret = regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 					&pll);
 		dev_err(cs35l41->dev,
-			"CSPL STS diag (cycle %u): last=0x%x bus_ret=%d polls=%u "
+			"CSPL STS diag (cycle %u): last=0x%x bus_ret=%d "
+			"first_ret=%d polls=%u "
 			"halo_booted=%d dsp_booted=%d dsp_running=%d "
 			"global_en=%u(%d) pll_force=%u(%d) "
 			"cspl_state=0x%x(%d) cspl_errorno=0x%x(%d)\n",
-			cs35l41->dsp_power_cycle, *sts_out, ret, 100,
+			cs35l41->dsp_power_cycle, *sts_out, ret, first_ret, 100,
 			cs35l41->halo_booted, cs35l41->dsp.booted,
 			cs35l41->dsp.running,
 			(pwr & CS35L41_GLOBAL_EN_MASK) ? 1 : 0, pwr_ret,
@@ -236,6 +244,10 @@ static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
 			be32_to_cpu(cspl_state), state_ret,
 			be32_to_cpu(cspl_errorno), errorno_ret);
 	}
+	if (polls_out)
+		*polls_out = 100;
+	if (first_ret_out)
+		*first_ret_out = first_ret;
 	return ret ? ret : -ETIMEDOUT;
 }
 
@@ -319,6 +331,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		snd_soc_component_get_drvdata(component);
 	unsigned int fw_status = 0xFFFFFFFF;
 	unsigned int sts_polls = 0;
+	int wait_first_ret = 0;
 	bool cold_start = false;
 	enum cs35l41_cspl_mboxcmd mboxcmd;
 	int ret = 0;
@@ -375,8 +388,39 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		 */
 		if (cs35l41->dsp.running) {
 			cs35l41_diag_cspl(cs35l41, "N7_resume_pre");
-			ret = cs35l41_cspl_wait_ready(cs35l41, &fw_status, &sts_polls);
+			ret = cs35l41_cspl_wait_ready(cs35l41, &fw_status,
+						      &sts_polls, &wait_first_ret);
 			if (ret) {
+				/*
+				 * R4.6 stock-faithful NONE probe: only a pure
+				 * timeout (ret == -ETIMEDOUT, i.e. the last bus
+				 * read succeeded, AND no bus error was recorded
+				 * at any point during the waits) earns exactly
+				 * one CSPL_MBOX_CMD_NONE handshake, after which
+				 * this cycle ends -- no same-cycle RESUME, and
+				 * the helper's return is never treated as
+				 * "ready" (stock passes any STS value for NONE).
+				 * halo_booted is not cleared.  Any recorded bus
+				 * error keeps the R4.5 behaviour: send nothing,
+				 * return the wait error.
+				 */
+				if (cs35l41->dsp.none_handshake &&
+				    ret == -ETIMEDOUT && wait_first_ret == 0) {
+					unsigned int raw_sts = 0xFFFFFFFF;
+					int raw_sts_ret;
+
+					ret = cs35l41_set_csplmboxcmd(cs35l41,
+						CSPL_MBOX_CMD_NONE, false, true);
+					raw_sts_ret = regmap_read(cs35l41->regmap,
+						CS35L41_CSPL_MBOX_STS, &raw_sts);
+					dev_info(cs35l41->dev,
+						"DSP debug none_handshake: wait timeout sts=0x%x polls=%u first_ret=%d -> sent CSPL_MBOX_CMD_NONE ret=%d raw_sts_after=0x%x(%d) cycle=%u\n",
+						fw_status, sts_polls,
+						wait_first_ret, ret, raw_sts,
+						raw_sts_ret,
+						cs35l41->dsp_power_cycle);
+					return ret;
+				}
 				dev_err(cs35l41->dev,
 					"CSPL status not ready (last=0x%x): %d\n",
 					fw_status, ret);
@@ -384,7 +428,8 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			}
 			cs35l41->cspl_sts_last = fw_status;
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
-			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, cold_start);
+			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, cold_start,
+						      false);
 			dev_info(cs35l41->dev,
 				"CSPL mailbox start: sts=%u cmd=%d ret=%d cycle=%u\n",
 				fw_status, mboxcmd, ret,
@@ -851,6 +896,36 @@ static int cs35l41_dsp_w1_prewrite_put(struct snd_kcontrol *kcontrol,
 	cs35l41->dsp.w1_prewrite = v;
 	dev_info(cs35l41->dev,
 		"DSP debug w1_prewrite=%ld (applies next DSP power-up)\n", v);
+	return 0;
+}
+
+static int cs35l41_dsp_none_handshake_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.none_handshake ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_none_handshake_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.none_handshake = v;
+	dev_info(cs35l41->dev,
+		"DSP debug none_handshake=%ld (applies next DSP power-up)\n", v);
 	return 0;
 }
 
@@ -1696,7 +1771,8 @@ static bool cs35l41_is_csplmboxsts_correct(enum cs35l41_cspl_mboxcmd cmd,
 }
 
 static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
-					enum cs35l41_cspl_mboxcmd cmd, bool cold_start)
+					enum cs35l41_cspl_mboxcmd cmd, bool cold_start,
+					bool allow_none)
 {
 	int ret = 0;
 	int first_ret = 0;
@@ -1722,10 +1798,15 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 		cs35l41->dsp_resume_ack_ms == 20) ? 20 : 5;
 
 	/* Refuse unknown commands without touching the bus; callers
-	 * only ever pass PAUSE/RESUME/REINIT/STOP_PRE_REINIT. */
+	 * only ever pass PAUSE/RESUME/REINIT/STOP_PRE_REINIT, plus the
+	 * single R4.6 none_handshake probe in cs35l41_dsp_load_ev,
+	 * which passes allow_none for CSPL_MBOX_CMD_NONE only.  For
+	 * cmd NONE the stock verify switch passes any STS value, so
+	 * a 0 return from this helper is never treated as "ready". */
 	if (cmd != CSPL_MBOX_CMD_PAUSE && cmd != CSPL_MBOX_CMD_RESUME &&
 		cmd != CSPL_MBOX_CMD_REINIT &&
-		cmd != CSPL_MBOX_CMD_STOP_PRE_REINIT) {
+		cmd != CSPL_MBOX_CMD_STOP_PRE_REINIT &&
+		!(allow_none && cmd == CSPL_MBOX_CMD_NONE)) {
 		dev_err(cs35l41->dev, "Invalid CSPL mailbox cmd %d\n", cmd);
 		return -EINVAL;
 	}
@@ -2093,6 +2174,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug W1 Prewrite", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_w1_prewrite_get,
 				cs35l41_dsp_w1_prewrite_put),
+			SOC_SINGLE_EXT("DSP Debug None Handshake", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_none_handshake_get,
+				cs35l41_dsp_none_handshake_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
@@ -2535,7 +2619,7 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 			}
 			/* POST_PMD is never a cold start: stock 5-poll ACK window. */
 			cs35l41_diag_cspl(cs35l41, "N10a_pre_pause");
-			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, false);
+			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, false, false);
 			/* Consume reload_tuning only on success so a
 			 * failed STOP_PRE_REINIT keeps its intent for
 			 * the next cycle instead of degrading to PAUSE. */
