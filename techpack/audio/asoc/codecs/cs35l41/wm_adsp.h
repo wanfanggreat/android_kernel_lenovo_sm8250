@@ -181,10 +181,14 @@ struct wm_adsp {
 	 * the extra HALO liveness reads in the state poll;
 	 * 0 (default) = zero behaviour change (no extra reads). */
 	bool virt2_read;
-	/* R4.7 safety gate: 1 (default, gate CLOSED) = force mute in
-	 * cs35l41_digital_mute when the amp PCM source is DSP,
-	 * blocking unmute; 0 = gate open, unmute passes.  ASP source
-	 * is never gated.  Released only by an explicit kcontrol
+	/* R4.7 safety gate, R4.8 completeness: 1 (default, gate
+	 * CLOSED) = hold both hardware mute fields muted whenever
+	 * the amp PCM source is DSP -- enforced in
+	 * cs35l41_digital_mute, MainAMP POST_PMU, the Digital PCM
+	 * Volume put, the hibernate-exit restore tail and the
+	 * amp-reset regcache sync scrub (cs35l41.c mute-gate
+	 * helpers); 0 = gate open, unmute passes.  ASP source is
+	 * never gated.  Released only by an explicit kcontrol
 	 * write; no other kernel condition releases it. */
 	bool mute_gate;
 	/* Set while the gate is actively blocking an unmute, so the
