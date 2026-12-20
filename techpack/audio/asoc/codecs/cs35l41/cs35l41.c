@@ -116,7 +116,7 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		if (cs35l41->halo_booted == false)
+		if (!cs35l41->halo_booted || !cs35l41->dsp.booted)
 			wm_halo_early_event(w, kcontrol, event);
 		else
 			cs35l41->dsp.booted = true;
@@ -166,6 +166,42 @@ cs35l41_cspl_cmd_for_status[CSPL_MBOX_STS_RDY_FOR_REINIT + 1] = {
 	[CSPL_MBOX_STS_RDY_FOR_REINIT] = CSPL_MBOX_CMD_REINIT,
 };
 
+/*
+ * Wait for CS35L41_CSPL_MBOX_STS to reach a start-legal value
+ * (0..CSPL_MBOX_STS_RDY_FOR_REINIT).  The firmware only writes
+ * the mailbox status register once it has booted, so a single
+ * read right after core start typically returns 0xFFFFFFFF.
+ * First read is immediate; subsequent reads are 1ms apart for
+ * at most 100 attempts (~100ms; DAPM event context may sleep).
+ * Bus errors do not abort the wait, but the last real error is
+ * returned; a status that stays illegal returns -ETIMEDOUT.
+ * *sts_out always receives the last raw value read (stays
+ * 0xFFFFFFFF when no read ever succeeded).  Illegal values are
+ * never cached into cspl_sts_last here.  Callers: DAPM event
+ * context only (never IRQ or mixer-get paths).
+ */
+static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
+				unsigned int *sts_out)
+{
+	unsigned int sts;
+	int ret = 0;
+	int i;
+
+	*sts_out = 0xFFFFFFFF;
+	for (i = 0; i < 100; i++) {
+		ret = regmap_read(cs35l41->regmap, CS35L41_CSPL_MBOX_STS,
+					&sts);
+		if (ret == 0) {
+			*sts_out = sts;
+			if (sts <= CSPL_MBOX_STS_RDY_FOR_REINIT)
+				return 0;
+		}
+		if (i < 99)
+			usleep_range(1000, 1100);
+	}
+	return ret ? ret : -ETIMEDOUT;
+}
+
 static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			       struct snd_kcontrol *kcontrol, int event)
 {
@@ -173,13 +209,13 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		snd_soc_dapm_to_component(w->dapm);
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(component);
-	unsigned int fw_status;
+	unsigned int fw_status = 0xFFFFFFFF;
 	enum cs35l41_cspl_mboxcmd mboxcmd;
 	int ret = 0;
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
-		if (cs35l41->halo_booted == false) {
+		if (!cs35l41->halo_booted || !cs35l41->dsp.booted) {
 			ret = wm_halo_event(w, kcontrol, event);
 			if (ret) {
 				dev_err(cs35l41->dev,
@@ -204,38 +240,35 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		 * Stock cs35l41_dsp_load_ev: after wm_halo_event(2),
 		 * if the DSP reports running, read CSPL_MBOX_STS and
 		 * send the mailbox command selected by the status
-		 * table above.  On any failure clear halo_booted so
-		 * the next DSP1 power-up retries wm_halo_event instead
-		 * of staying permanently muted.
+		 * table above.  Wait (bounded) for a start-legal status:
+		 * the firmware writes it only after boot, so the first
+		 * read after core start typically returns 0xFFFFFFFF.
+		 * On failure do not clear halo_booted: the firmware is
+		 * loaded and the core may be running, and clearing the
+		 * flag only forced a full stop+reload next cycle while
+		 * dsp.booted/running stayed set (contradictory status
+		 * that kept the HAL gate closed permanently in R4.3).
+		 * The error still propagates to DAPM, and recovery is
+		 * the next power cycle or the fault-IRQ amp reset path.
 		 */
 		if (cs35l41->dsp.running) {
-			ret = regmap_read(cs35l41->regmap,
-					  CS35L41_CSPL_MBOX_STS, &fw_status);
+			ret = cs35l41_cspl_wait_ready(cs35l41, &fw_status);
 			if (ret) {
 				dev_err(cs35l41->dev,
-					"Failed to read CSPL_MBOX_STS: %d\n",
-					ret);
-				cs35l41->halo_booted = false;
+					"CSPL status not ready (last=0x%x): %d\n",
+					fw_status, ret);
 				return ret;
-			}
-			if (fw_status > CSPL_MBOX_STS_RDY_FOR_REINIT) {
-				dev_err(cs35l41->dev,
-					"Firmware status is invalid(%u)\n",
-					fw_status);
-				cs35l41->halo_booted = false;
-				return -EINVAL;
 			}
 			cs35l41->cspl_sts_last = fw_status;
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
 			dev_info(cs35l41->dev,
-				 "CSPL mailbox start: sts=%u cmd=%d ret=%d\n",
-				 fw_status, mboxcmd, ret);
+				"CSPL mailbox start: sts=%u cmd=%d ret=%d\n",
+				fw_status, mboxcmd, ret);
 			if (ret) {
 				dev_err(cs35l41->dev,
 					"CSPL mailbox start failed (sts=%u cmd=%d): %d\n",
 					fw_status, mboxcmd, ret);
-				cs35l41->halo_booted = false;
 				return ret;
 			}
 		}
@@ -999,6 +1032,7 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 		member->halo_booted = false;
 		member->dsp.booted = false;
 		member->dsp.running = false;
+		member->cspl_sts_last = -1;
 
 		if (reset_gpio) {
 			regcache_cache_only(member->regmap, true);
@@ -2092,28 +2126,40 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 						cs35l41_pup_patch,
 						ARRAY_SIZE(cs35l41_pup_patch));
 
-		regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
-				   CS35L41_GLOBAL_EN_MASK,
-				   1 << CS35L41_GLOBAL_EN_SHIFT);
-
-		usleep_range(1000, 1100);
-
 		/*
-		 * The CSPL mailbox start command lives in
-		 * cs35l41_dsp_load_ev (stock behaviour); do not send a
-		 * second RESUME/REINIT from here.  Re-write the cached
-		 * AMP Enable level if the DSP is already booted, as
-		 * stock main_amp_event event 2 does.
+		 * Stock main_amp_event event 2 order: cached AMP
+		 * Enable virtual-mailbox write first, then
+		 * GLOBAL_EN=1, then clear AMP_OUT_MUTE, then
+		 * unmask IRQ1_MASK1 VPBR flag.  (LOS24 previously
+		 * set GLOBAL_EN first with a 1ms sleep and never
+		 * cleared the mute or unmasked the flag.)  The CSPL
+		 * mailbox start command lives in dsp_load_ev; do
+		 * not send a second RESUME/REINIT from here.
 		 */
 		if (cs35l41->halo_booted)
 			regmap_write(cs35l41->regmap,
-				     CS35L41_DSP_VIRT1_MBOX_8,
-				     cs35l41->amp_enable);
+					CS35L41_DSP_VIRT1_MBOX_8,
+					cs35l41->amp_enable);
+
+		regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
+					CS35L41_GLOBAL_EN_MASK,
+					1 << CS35L41_GLOBAL_EN_SHIFT);
+		regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
+					1 << CS35L41_AMP_MUTE_SHIFT, 0);
+		regmap_update_bits(cs35l41->regmap, CS35L41_IRQ1_MASK1,
+					CS35L41_VPBR_FLAG_MASK, 0);
+		break;
+	case SND_SOC_DAPM_PRE_PMD:
+		/* Stock main_amp_event event 4: hardware-mute the amp
+		 * before the mailbox PAUSE/STOP in POST_PMD below. */
+		regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
+					1 << CS35L41_AMP_MUTE_SHIFT,
+					1 << CS35L41_AMP_MUTE_SHIFT);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		if (cs35l41->dsp.running && cs35l41->pcm_source_dsp) {
-			regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK2,
-				     0xFFFFFFFF);
+			/* Stock POST_PMD does not mask IRQ1 here; the
+			 * mailbox helper unmasks/remasks IRQ2 itself. */
 			//Unmute PA if DC are less than 3 times, or keep muted state
 			//if (cs35l41->dc_current_cnt <
 			//    CS35L41_DC_CURRENT_THRESHOLD)
@@ -2137,9 +2183,10 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 			regmap_write(cs35l41->regmap,
 				     CS35L41_DSP_VIRT1_MBOX_8, 0);
 		}
-		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
-				   CS35L41_PLL_FORCE_EN_MASK, 0);
-
+		/* Stock POST_PMD does not touch PLL_CLK_CTRL: the
+		 * forced PLL clock stays configured across stream
+		 * stop so the next RESUME is issued under the same
+		 * clock setup as this cycle's PAUSE. */
 		regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
 				   CS35L41_GLOBAL_EN_MASK, 0);
 
@@ -2199,7 +2246,8 @@ static const struct snd_soc_dapm_widget cs35l41_dapm_widgets[] = {
 
 	SND_SOC_DAPM_OUT_DRV_E("Main AMP", CS35L41_PWR_CTRL2, 0, 0, NULL, 0,
 			       cs35l41_main_amp_event,
-			       SND_SOC_DAPM_POST_PMD | SND_SOC_DAPM_POST_PMU),
+			SND_SOC_DAPM_PRE_PMD | SND_SOC_DAPM_POST_PMD |
+			SND_SOC_DAPM_POST_PMU),
 	SND_SOC_DAPM_SUPPLY("Hibernate", SND_SOC_NOPM, 0, 0,
 	     cs35l41_hibernate,
 	     SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
