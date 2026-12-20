@@ -4836,6 +4836,10 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * nothing); HAL may set this via the DSP Debug None Handshake
 	 * control. */
 	dsp->none_handshake = false;
+	/* R4.6: default keeps the R4.5 running gate on the fast-switch
+	 * Enable edge; HAL may clear this via the DSP Debug Fs Running
+	 * Gate control. */
+	dsp->fs_running_gate = true;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_halo_init);

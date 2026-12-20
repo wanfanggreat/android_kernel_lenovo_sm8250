@@ -125,6 +125,11 @@ struct wm_adsp {
 	 * timeout (no bus error during the waits); 0 = R4.5 (send
 	 * nothing, return the error). */
 	bool none_handshake;
+	/* R4.6 debug switch: 1 = fast-switch Enable edge downloads only
+	 * while dsp.running (default, R4.5/LOS24 behaviour); 0 = stock
+	 * (no running gate, download on the 0->1 edge even before
+	 * running, provided the firmware coeff controls exist). */
+	bool fs_running_gate;
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;

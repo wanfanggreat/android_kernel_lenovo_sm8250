@@ -929,6 +929,36 @@ static int cs35l41_dsp_none_handshake_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+static int cs35l41_dsp_fs_running_gate_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.fs_running_gate ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_fs_running_gate_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.fs_running_gate = v;
+	dev_info(cs35l41->dev,
+		"DSP debug fs_running_gate=%ld (applies next DSP power-up)\n", v);
+	return 0;
+}
+
 /*
  * Read-only DSP/amp status controls.  These exist so a DSP
  * bring-up test can read state with tinymix without writing any
@@ -1442,6 +1472,8 @@ static int cs35l41_do_fast_switch(struct cs35l41_private *cs35l41)
 	s32 data_ctl_len, val;
 	__be32 *data_ctl_buf, cmd_ctl, st_ctl;
 	bool fw_running = false;
+	int upd_ret = 0, cmd_ret = 0, state_ret = 0;
+	unsigned int state_attempts = 0;
 
 	data_ctl_buf = NULL;
 
@@ -1523,8 +1555,21 @@ static int cs35l41_do_fast_switch(struct cs35l41_private *cs35l41)
 		}
 	}
 
-	wm_adsp_write_ctl(&cs35l41->dsp, "CSPL_UPDATE_PARAMS_CONFIG",
+	upd_ret = wm_adsp_write_ctl(&cs35l41->dsp, "CSPL_UPDATE_PARAMS_CONFIG",
 			  data_ctl_buf, data_ctl_len * sizeof(s32));
+	if (upd_ret) {
+		/* Firmware coeff controls do not exist (e.g. firmware not
+		 * loaded yet) or the bus write failed: do not silently
+		 * continue to CSPL_COMMAND.  fast_switch_en stays cached
+		 * by the caller like stock, but the failure is logged. */
+		dev_err(cs35l41->dev,
+			"fast-switch UPDATE_PARAMS_CONFIG write failed: file=%s idx=%u len=%d ret=%d running=%d fs_running_gate=%d\n",
+			fw_name, cs35l41->fast_switch_file_idx, data_ctl_len,
+			upd_ret, cs35l41->dsp.running,
+			cs35l41->dsp.fs_running_gate ? 1 : 0);
+		ret = upd_ret;
+		goto exit;
+	}
 
 	dev_dbg(cs35l41->dev, "Wrote %u reg for CSPL_UPDATE_PARAMS_CONFIG\n",
 		data_ctl_len);
@@ -1537,13 +1582,25 @@ static int cs35l41_do_fast_switch(struct cs35l41_private *cs35l41)
 		dev_dbg(cs35l41->dev, "%u\n", be32_to_cpu(data_ctl_buf[i]));
 #endif
 	cmd_ctl = cpu_to_be32(CSPL_CMD_UPDATE_PARAM);
-	wm_adsp_write_ctl(&cs35l41->dsp, "CSPL_COMMAND", &cmd_ctl, sizeof(s32));
+	cmd_ret = wm_adsp_write_ctl(&cs35l41->dsp, "CSPL_COMMAND", &cmd_ctl,
+				    sizeof(s32));
+	if (cmd_ret) {
+		dev_err(cs35l41->dev,
+			"fast-switch CSPL_COMMAND write failed: file=%s idx=%u ret=%d running=%d fs_running_gate=%d\n",
+			fw_name, cs35l41->fast_switch_file_idx, cmd_ret,
+			cs35l41->dsp.running,
+			cs35l41->dsp.fs_running_gate ? 1 : 0);
+		ret = cmd_ret;
+		goto exit;
+	}
 
 	/* Verify CSPL COMMAND */
+	st_ctl = cpu_to_be32(-1);
 	for (i = 0; i < 5; i++) {
-		wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE", &st_ctl,
-				 sizeof(s32));
-		if (be32_to_cpu(st_ctl) == CSPL_ST_RUNNING) {
+		state_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE",
+					     &st_ctl, sizeof(s32));
+		state_attempts = i + 1;
+		if (state_ret == 0 && be32_to_cpu(st_ctl) == CSPL_ST_RUNNING) {
 			dev_dbg(cs35l41->dev,
 				"CSPL STATE == RUNNING (%u attempt)\n", i);
 			fw_running = true;
@@ -1553,9 +1610,19 @@ static int cs35l41_do_fast_switch(struct cs35l41_private *cs35l41)
 		usleep_range(100, 110);
 	}
 
+	dev_info(cs35l41->dev,
+		 "fast-switch download: file=%s idx=%u len=%d upd_ret=%d "
+		 "cmd_ret=%d cspl_state=0x%x(%d) attempts=%u running=%d "
+		 "fw_running=%d\n",
+		 fw_name, cs35l41->fast_switch_file_idx, data_ctl_len,
+		 upd_ret, cmd_ret, be32_to_cpu(st_ctl), state_ret,
+		 state_attempts, cs35l41->dsp.running, fw_running ? 1 : 0);
+
 	if (!fw_running) {
-		dev_err(cs35l41->dev, "CSPL_STATE (%d) is not running\n",
-			st_ctl);
+		dev_err(cs35l41->dev,
+			"CSPL_STATE (%d) is not running (state_ret=%d, file=%s idx=%u)\n",
+			st_ctl, state_ret, fw_name,
+			cs35l41->fast_switch_file_idx);
 		ret = -1;
 		goto exit;
 	}
@@ -1573,14 +1640,29 @@ static int cs35l41_fast_switch_en_put(struct snd_kcontrol *kcontrol,
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(component);
 	bool en = ucontrol->value.integer.value[0];
+	bool gate_open;
 
 	/*
 	 * Stock cs35l41_fast_switch_en_put downloads the currently
-	 * selected delta file on a 0 -> non-0 transition.  Gate on
-	 * dsp.running so enabling fast-switch while in ASP mode
-	 * (no DSP controls loaded) only caches the flag.
+	 * selected delta file on a 0 -> non-0 transition.  LOS24
+	 * added a gate on dsp.running so enabling fast-switch while
+	 * in ASP mode (no DSP controls loaded) only caches the flag.
+	 * R4.6: fs_running_gate=0 removes that condition (stock has
+	 * no running gate) so the edge downloads even before running;
+	 * the download then proceeds only when the firmware coeff
+	 * controls actually exist, proven inside
+	 * cs35l41_do_fast_switch() by the checked
+	 * wm_adsp_write_ctl() returns (a missing control fails the
+	 * UPDATE_PARAMS_CONFIG write and is dev_err-logged there;
+	 * fast_switch_en still caches the value like stock).
+	 * fs_running_gate=1 (default) is the R4.5 behaviour.
 	 */
-	if (en && !cs35l41->fast_switch_en && cs35l41->dsp.running) {
+	gate_open = cs35l41->dsp.fs_running_gate ? cs35l41->dsp.running : true;
+	if (en && !cs35l41->fast_switch_en && gate_open) {
+		if (!cs35l41->dsp.fs_running_gate && !cs35l41->dsp.running)
+			dev_info(cs35l41->dev,
+				"DSP debug fs_running_gate=0: fast-switch Enable edge before DSP running (file_idx=%u)\n",
+				cs35l41->fast_switch_file_idx);
 		cs35l41->fast_switch_en = en;
 		return cs35l41_do_fast_switch(cs35l41);
 	}
@@ -2177,6 +2259,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug None Handshake", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_none_handshake_get,
 				cs35l41_dsp_none_handshake_put),
+			SOC_SINGLE_EXT("DSP Debug Fs Running Gate", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_fs_running_gate_get,
+				cs35l41_dsp_fs_running_gate_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
