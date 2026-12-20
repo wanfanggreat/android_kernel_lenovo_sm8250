@@ -99,6 +99,13 @@ struct wm_adsp_state_poll_sample {
 	int sts_ret;
 	int irq_ret;
 	int pwr_ret;
+	/* R4.7 virt2_read per-sample firmware-liveness reads
+	 * (HALO_HEARTBEAT / HALO_STATE coeff controls); untouched
+	 * (zero) unless virt2_read is on. */
+	int halo_heartbeat;
+	int halo_state;
+	int halo_heartbeat_ret;
+	int halo_state_ret;
 };
 
 struct wm_adsp {
@@ -169,6 +176,11 @@ struct wm_adsp {
 	 * case (stock never writes it), so bit16 stays 0 until the
 	 * first set_sysclk. */
 	bool pll_force;
+	/* R4.7 diagnostics switch: 1 = enable the VIRT2 payload /
+	 * late-ACK observation reads in cs35l41_set_csplmboxcmd and
+	 * the extra HALO liveness reads in the state poll;
+	 * 0 (default) = zero behaviour change (no extra reads). */
+	bool virt2_read;
 	bool state_poll_work_init;
 	bool state_poll_active;
 	bool state_poll_summary_done;

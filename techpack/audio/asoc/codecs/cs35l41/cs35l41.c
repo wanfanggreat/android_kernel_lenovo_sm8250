@@ -1065,6 +1065,36 @@ static int cs35l41_dsp_pll_force_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+static int cs35l41_dsp_virt2_read_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.virt2_read ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_virt2_read_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.virt2_read = v;
+	dev_info(cs35l41->dev,
+		"DSP debug virt2_read=%ld (VIRT2 payload + late observation + HALO liveness reads)\n", v);
+	return 0;
+}
+
 /*
  * Read-only DSP/amp status controls.  These exist so a DSP
  * bring-up test can read state with tinymix without writing any
@@ -1982,6 +2012,9 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	unsigned int ack_polls_max;
 	unsigned int ack_polls = 0;
 	unsigned int ack_at = 0;
+	/* R4.7 virt2_read observation (see poll loop below). */
+	bool late_virt2 = false;
+	ktime_t ack_poll_start_ts = ktime_set(0, 0);
 
 	/* R4.5 H2: only a cold-start RESUME (firmware CORE_EN ran in
 	 * this same dsp_load_ev cycle) may use the extended ACK
@@ -2054,6 +2087,7 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 		    (cmd == CSPL_MBOX_CMD_RESUME ||
 		     cmd == CSPL_MBOX_CMD_REINIT))
 			cs35l41->dsp.state_poll_ack_start_ts = ktime_get();
+		ack_poll_start_ts = ktime_get();
 		for (i = 0; i < ack_polls_max; i++) {
 			ack_polls++;
 			usleep_range(1000, 1010);
@@ -2068,6 +2102,33 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 				dev_dbg(cs35l41->dev,
 					"%u: Received ACK in EINT for mbox cmd (%d)\n",
 					i, cmd);
+				/* R4.7 virt2_read: at the first bit21,
+				 * read the VIRT2 payload and DSP_MBOX_1
+				 * once and log them, before the existing
+				 * W1C clear below.  Both are data registers
+				 * (readable+volatile; R4.7 P2 proved reads
+				 * have no side effect -- never write any
+				 * STATUS register here).  DSP_MBOX_1 is
+				 * 0x13000; CS35L41_CSPL_MBOX_STS (the poll
+				 * register below) is DSP_MBOX_2 at 0x13004. */
+				if (cs35l41->dsp.virt2_read) {
+					unsigned int virt2_payload = 0;
+					unsigned int mbox1_val = 0;
+					long long ack_ms;
+
+					regmap_read(cs35l41->regmap,
+						CS35L41_DSP_VIRT2_MBOX_1,
+						&virt2_payload);
+					regmap_read(cs35l41->regmap,
+						CS35L41_DSP_MBOX_1, &mbox1_val);
+					ack_ms = (long long)ktime_to_ms(
+						ktime_sub(ktime_get(),
+							  ack_poll_start_ts));
+					dev_info(cs35l41->dev,
+						"VIRT2DIAG cmd=%d virt2_mbox1=0x%08x mbox_sts=0x%08x ack_ms=%d\n",
+						cmd, virt2_payload, mbox1_val,
+						(int)ack_ms);
+				}
 				regmap_write(cs35l41->regmap,
 						CS35L41_IRQ1_STATUS2,
 						1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
@@ -2081,6 +2142,53 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 		    (cmd == CSPL_MBOX_CMD_RESUME ||
 		     cmd == CSPL_MBOX_CMD_REINIT))
 			cs35l41->dsp.state_poll_ack_end_ts = ktime_get();
+
+		/* R4.7 virt2_read observation extension, RESUME only
+		 * (the cmd whose ACK budget resume_ack_ms governs;
+		 * the initial window above is unchanged): keep
+		 * polling bit21 until 100 polls (~100ms from ACK-poll
+		 * start) so a late VIRT2 write is timestamped and its
+		 * payload read once.  This never converts a late
+		 * arrival into an ACK: ack stays false, bit21 is not
+		 * cleared here, and the return below stays the R4.6
+		 * timeout error (-ETIMEDOUT, forced for the late case
+		 * further down). */
+		if (!ack && cs35l41->dsp.virt2_read &&
+		    cmd == CSPL_MBOX_CMD_RESUME) {
+			while (ack_polls < 100) {
+				unsigned int late_sts = 0;
+
+				ack_polls++;
+				usleep_range(1000, 1010);
+				if (regmap_read(cs35l41->regmap,
+						CS35L41_IRQ1_STATUS2,
+						&late_sts) < 0)
+					continue;
+				if (!(late_sts &
+				      (1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT)))
+					continue;
+				{
+					unsigned int virt2_payload = 0;
+					unsigned int mbox1_val = 0;
+					long long at_ms;
+
+					regmap_read(cs35l41->regmap,
+						CS35L41_DSP_VIRT2_MBOX_1,
+						&virt2_payload);
+					regmap_read(cs35l41->regmap,
+						CS35L41_DSP_MBOX_1, &mbox1_val);
+					at_ms = (long long)ktime_to_ms(
+						ktime_sub(ktime_get(),
+							  ack_poll_start_ts));
+					dev_info(cs35l41->dev,
+						"LATEVIRT2 cmd=%d virt2=0x%08x sts=0x%08x at_ms=%d\n",
+						cmd, virt2_payload, mbox1_val,
+						(int)at_ms);
+				}
+				late_virt2 = true;
+				break;
+			}
+		}
 
 		if (!ack)
 			dev_err(cs35l41->dev,
@@ -2177,6 +2285,13 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			-ETIMEDOUT : -ENOMSG;
 	else
 		ret = first_ret;
+	/* R4.7: a late VIRT2 observed by the extension above is
+	 * still a timeout, never a success; keep the R4.6 timeout
+	 * error -ETIMEDOUT even when the final STS read no longer
+	 * matches the expected state (otherwise -ENOMSG).  Bus
+	 * errors computed above keep their priority. */
+	if (late_virt2 && (ret == -ETIMEDOUT || ret == -ENOMSG))
+		ret = -ETIMEDOUT;
 	if (!ret && mask_ret < 0)
 		ret = mask_ret;
 
@@ -2403,6 +2518,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Pll Force", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_pll_force_get,
 				cs35l41_dsp_pll_force_put),
+			SOC_SINGLE_EXT("DSP Debug Virt2 Read", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_virt2_read_get,
+				cs35l41_dsp_virt2_read_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 

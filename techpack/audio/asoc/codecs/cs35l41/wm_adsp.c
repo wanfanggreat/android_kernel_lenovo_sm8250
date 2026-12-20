@@ -2643,7 +2643,10 @@ EXPORT_SYMBOL_GPL(wm_adsp_read_ctl);
  * and PWR_CTRL1 GLOBAL_EN every ~5ms for 250ms into a fixed
  * cache, then prints one consolidated summary.  That is 5 bus
  * reads per sample (plus 2 one-off reads at summary time) and
- * nothing when the switch is off.  CORE_EN / RESUME cmd / ACK
+ * nothing when the switch is off.  R4.7 virt2_read adds 2 coeff
+ * reads per sample (HALO_HEARTBEAT/HALO_STATE) and 3 one-off
+ * window-end reads (DSP1_WDT_STATUS, DSP1_TIMESTAMP_COUNT,
+ * CLOCK_DETECT_1), appended to the summary line.  CORE_EN / RESUME cmd / ACK
  * poll timestamps are recorded by wm_halo_event() and the
  * mailbox helper when the switch is on.
  */
@@ -2671,6 +2674,13 @@ static void wm_adsp_state_poll_print_summary(struct wm_adsp *dsp,
 	unsigned int i, err_samples = 0;
 	unsigned int pwr = 0, pll = 0;
 	int pwr_ret, pll_ret;
+	/* R4.7 virt2_read window-end reads (only performed when
+	 * virt2_read is on; the fields are still appended to the
+	 * summary line below, flagged by virt2=0 when off). */
+	unsigned int virt2_wdt_status = 0, virt2_timestamp = 0;
+	unsigned int virt2_clock_detect1 = 0;
+	int virt2_wdt_ret = 0, virt2_timestamp_ret = 0;
+	int virt2_clock_detect1_ret = 0;
 
 	if (!dsp->state_poll_nsamples || dsp->state_poll_summary_done)
 		return;
@@ -2689,7 +2699,8 @@ static void wm_adsp_state_poll_print_summary(struct wm_adsp *dsp,
 	for (i = 0; i < dsp->state_poll_nsamples; i++) {
 		s = &dsp->state_poll_samples[i];
 		if (s->state_ret || s->errorno_ret || s->sts_ret ||
-		    s->irq_ret || s->pwr_ret)
+		    s->irq_ret || s->pwr_ret || s->halo_heartbeat_ret ||
+		    s->halo_state_ret)
 			err_samples++;
 		if (first_ack_ms < 0 && s->irq_ret == 0 &&
 		    (s->irq1_status2 & (1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT)))
@@ -2714,6 +2725,27 @@ static void wm_adsp_state_poll_print_summary(struct wm_adsp *dsp,
 	pwr_ret = regmap_read(dsp->regmap, CS35L41_PWR_CTRL1, &pwr);
 	pll_ret = regmap_read(dsp->regmap, CS35L41_PLL_CLK_CTRL, &pll);
 
+	/* R4.7 virt2_read: one-off window-end reads of the DSP
+	 * watchdog status, timestamp counter and clock-detect
+	 * register.  These are DSP core registers at absolute
+	 * regmap addresses (readable+volatile in cs35l41-tables.c),
+	 * so a single-word regmap_read is the correct API here --
+	 * wm_adsp_read_data_word() maps XM/YM/PM coeff memory
+	 * offsets and masks to 24 bits, which does not apply.
+	 * PLL_CLK_CTRL above is the existing R4.6 summary read;
+	 * its full value is appended below when virt2_read is on. */
+	if (dsp->virt2_read) {
+		virt2_wdt_ret = regmap_read(dsp->regmap,
+					    CS35L41_DSP1_WDT_STATUS,
+					    &virt2_wdt_status);
+		virt2_timestamp_ret = regmap_read(dsp->regmap,
+						  CS35L41_DSP1_TIMESTAMP_COUNT,
+						  &virt2_timestamp);
+		virt2_clock_detect1_ret = regmap_read(dsp->regmap,
+						      CS35L41_CLOCK_DETECT_1,
+						      &virt2_clock_detect1);
+	}
+
 	adsp_info(dsp,
 		  "CSPLPOLL reason=%s cycle=%u fw=%d nsamples=%u err_samples=%u extclk_freq=%d running=%d booted=%d window_ms=%lld\n",
 		  reason, dsp->state_poll_cycle, dsp->fw,
@@ -2730,19 +2762,27 @@ static void wm_adsp_state_poll_print_summary(struct wm_adsp *dsp,
 		  wm_adsp_state_poll_rel_ms(first->ts, base),
 		  wm_adsp_state_poll_rel_ms(last->ts, base));
 	adsp_info(dsp,
-		  "CSPLPOLL first_change_ms rel_resume_cmd: sts=%lld state=%lld errorno=%lld ack_sticky=%lld final_sts=0x%x final_state=0x%x final_errorno=0x%x final_irq1_status2=0x%x final_global_en=%u last_ret=%d/%d/%d/%d/%d global_en_read=%u(%d) pll_force=%u(%d)\n",
+		  "CSPLPOLL first_change_ms rel_resume_cmd: sts=%lld state=%lld errorno=%lld ack_sticky=%lld final_sts=0x%x final_state=0x%x final_errorno=0x%x final_irq1_status2=0x%x final_global_en=%u last_ret=%d/%d/%d/%d/%d global_en_read=%u(%d) pll_force=%u(%d) virt2=%d virt2_halo_hb_first=0x%x virt2_halo_hb_final=0x%x(%d) virt2_halo_state_final=0x%x(%d) virt2_wdt_status=0x%x(%d) virt2_timestamp_count=0x%x(%d) virt2_clock_detect1=0x%x(%d) virt2_pll_clk_ctrl=0x%x(%d)\n",
 		  first_sts_ms, first_state_ms, first_errorno_ms, first_ack_ms,
 		  last->sts, last->state, last->errorno, last->irq1_status2,
 		  last->global_en, last->state_ret, last->errorno_ret,
 		  last->sts_ret, last->irq_ret, last->pwr_ret,
 		  (pwr & CS35L41_GLOBAL_EN_MASK) ? 1 : 0, pwr_ret,
-		  (pll & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0, pll_ret);
+		  (pll & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0, pll_ret,
+		  dsp->virt2_read ? 1 : 0,
+		  first->halo_heartbeat, last->halo_heartbeat,
+		  last->halo_heartbeat_ret, last->halo_state,
+		  last->halo_state_ret, virt2_wdt_status, virt2_wdt_ret,
+		  virt2_timestamp, virt2_timestamp_ret,
+		  virt2_clock_detect1, virt2_clock_detect1_ret,
+		  pll, pll_ret);
 }
 
 static void wm_adsp_state_poll_take_sample(struct wm_adsp *dsp)
 {
 	struct wm_adsp_state_poll_sample *s;
 	s32 state = 0, errorno = 0;
+	s32 halo_heartbeat = 0, halo_state = 0;
 	unsigned int sts = 0xFFFFFFFF, irq = 0, pwr = 0;
 
 	if (dsp->state_poll_nsamples >= WM_ADSP_STATE_POLL_MAX_SAMPLES)
@@ -2756,6 +2796,22 @@ static void wm_adsp_state_poll_take_sample(struct wm_adsp *dsp)
 	s->errorno_ret = wm_adsp_read_ctl(dsp, "CSPL_ERRORNO", &errorno,
 					  sizeof(errorno));
 	s->errorno = be32_to_cpu(errorno);
+	/* R4.7 virt2_read: two extra coeff reads per sample
+	 * (HALO_HEARTBEAT / HALO_STATE, FIRMWARE_HALO_CSPL XM
+	 * controls verified in the wmfw descriptors).  A frozen
+	 * heartbeat across the window distinguishes a hung
+	 * firmware from one that is alive but rejecting commands.
+	 * Two reads per 5ms sample do not materially change the
+	 * poll cadence; nothing is read when virt2_read is off. */
+	if (dsp->virt2_read) {
+		s->halo_heartbeat_ret = wm_adsp_read_ctl(dsp,
+			"HALO_HEARTBEAT", &halo_heartbeat,
+			sizeof(halo_heartbeat));
+		s->halo_heartbeat = be32_to_cpu(halo_heartbeat);
+		s->halo_state_ret = wm_adsp_read_ctl(dsp, "HALO_STATE",
+			&halo_state, sizeof(halo_state));
+		s->halo_state = be32_to_cpu(halo_state);
+	}
 	s->sts_ret = regmap_read(dsp->regmap, CS35L41_CSPL_MBOX_STS, &sts);
 	s->sts = sts;
 	s->irq_ret = regmap_read(dsp->regmap, CS35L41_IRQ1_STATUS2, &irq);
@@ -5062,6 +5118,9 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * unconditionally (stock never writes bit16 at probe), so
 	 * pll_force=1 takes effect at the first set_sysclk. */
 	dsp->pll_force = true;
+	/* R4.7: virt2_read defaults off (zero behaviour change);
+	 * HAL may set this via the DSP Debug Virt2 Read control. */
+	dsp->virt2_read = false;
 	INIT_DELAYED_WORK(&dsp->state_poll_work, wm_adsp_state_poll_work);
 	dsp->state_poll_work_init = true;
 	return 0;
