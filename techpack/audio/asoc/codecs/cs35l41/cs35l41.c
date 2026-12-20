@@ -406,12 +406,12 @@ static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41)
 			     CSPL_MBOX_CMD_OUT_OF_HIBERNATE);
 			usleep_range(1000, 1100);
 			ret = regmap_read(cs35l41->regmap,
-			  CS35L41_CSPL_MBOX_STS, &status);
+				CS35L41_CSPL_MBOX_STS, &status);
 			if (ret < 0)
 				dev_err(cs35l41->dev,
-				 "%s: mbox status read fail\n",
-				 "cs35l41_exit_hibernate");
-			if (status == CSPL_MBOX_STS_PAUSED)
+					"%s: mbox status read fail: %d\n",
+					"cs35l41_exit_hibernate", ret);
+			else if (status == CSPL_MBOX_STS_PAUSED)
 				woke = true;
 		}
 		if (woke)
@@ -1487,6 +1487,16 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	int ret = 0;
 	unsigned int sts, i;
 	bool ack = false;
+	int sts_ret;
+
+	/* Refuse unknown commands without touching the bus; callers
+	 * only ever pass PAUSE/RESUME/REINIT/STOP_PRE_REINIT. */
+	if (cmd != CSPL_MBOX_CMD_PAUSE && cmd != CSPL_MBOX_CMD_RESUME &&
+		cmd != CSPL_MBOX_CMD_REINIT &&
+		cmd != CSPL_MBOX_CMD_STOP_PRE_REINIT) {
+		dev_err(cs35l41->dev, "Invalid CSPL mailbox cmd %d\n", cmd);
+		return -EINVAL;
+	}
 
 	/* Reset DSP sticky bit */
 	regmap_write(cs35l41->regmap, CS35L41_IRQ2_STATUS2,
@@ -1502,7 +1512,14 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	/* Unmask DSP INT */
 	regmap_update_bits(cs35l41->regmap, CS35L41_IRQ2_MASK2,
 			   1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT, 0);
-	regmap_write(cs35l41->regmap, CS35L41_CSPL_MBOX_CMD_DRV, cmd);
+	ret = regmap_write(cs35l41->regmap, CS35L41_CSPL_MBOX_CMD_DRV,
+		cmd);
+	if (ret < 0) {
+		dev_err(cs35l41->dev,
+			"Failed to write CSPL mailbox cmd %d: %d\n",
+			cmd, ret);
+		return ret;
+	}
 
 	/* Poll for DSP ACK */
 	for (i = 0; i < 5; i++) {
@@ -1534,20 +1551,20 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			   1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT,
 			   1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT);
 
-	ret = regmap_read(cs35l41->regmap, CS35L41_CSPL_MBOX_STS, &sts);
-	if (ret < 0) {
-		dev_err(cs35l41->dev, "Failed to read %u\n",
-			CS35L41_CSPL_MBOX_STS);
-		ret = -EACCES;
-	} else {
-		cs35l41->cspl_sts_last = sts;
+	sts_ret = regmap_read(cs35l41->regmap, CS35L41_CSPL_MBOX_STS, &sts);
+	if (sts_ret < 0) {
+		dev_err(cs35l41->dev,
+			"Failed to read CSPL_MBOX_STS: %d\n", sts_ret);
+		return sts_ret;
 	}
+	if (sts <= CSPL_MBOX_STS_HIBERNATE)
+		cs35l41->cspl_sts_last = sts;
 
 	if (!cs35l41_is_csplmboxsts_correct(cmd,
-					    (enum cs35l41_cspl_mboxstate)sts)) {
+					(enum cs35l41_cspl_mboxstate)sts)) {
 		dev_err(cs35l41->dev,
 			"Failed to set mailbox(cmd: %u, sts: %u)\n", cmd, sts);
-		ret = -ENOMSG;
+		return -ENOMSG;
 	}
 
 	return ret;
@@ -2168,15 +2185,15 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 
 			if (cs35l41->reload_tuning) {
 				mboxcmd = CSPL_MBOX_CMD_STOP_PRE_REINIT;
-				/*
-				 * Reset reload_tuning, so driver does not
-				 * continuously reload tuning file
-				 */
-				cs35l41->reload_tuning = false;
 			} else {
 				mboxcmd = CSPL_MBOX_CMD_PAUSE;
 			}
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
+			/* Consume reload_tuning only on success so a
+			 * failed STOP_PRE_REINIT keeps its intent for
+			 * the next cycle instead of degrading to PAUSE. */
+			if (!ret && cs35l41->reload_tuning)
+				cs35l41->reload_tuning = false;
 			dev_info(cs35l41->dev,
 				 "CSPL mailbox stop: cmd=%d ret=%d\n",
 				 mboxcmd, ret);
