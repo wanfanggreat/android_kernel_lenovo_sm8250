@@ -157,6 +157,18 @@ struct wm_adsp {
 	/* R4.6 diagnostics switch: 1 = run the post-RESUME state poll
 	 * described above; 0 (default) = zero behaviour change. */
 	bool state_poll;
+	/* R4.7 alignment switch: 1 = skip the legacy IRQ DC branch
+	 * actions for IRQ1_STATUS2 bit21 in cs35l41_irq (no
+	 * IRQ1_MASK2 write, no bit21 clear, no "DC current detected"
+	 * log; stock has no DC branch); 0 (default) = R4.6 behaviour. */
+	bool dc_fix;
+	/* R4.7 alignment switch: 1 = include PLL_FORCE_EN (bit16) in
+	 * the component_set_sysclk PLL_CLK_CTRL writes (default, the
+	 * R4.6 hw_params behaviour); 0 = set_sysclk never writes
+	 * bit16.  No probe/set_pdata path writes bit16 in either
+	 * case (stock never writes it), so bit16 stays 0 until the
+	 * first set_sysclk. */
+	bool pll_force;
 	bool state_poll_work_init;
 	bool state_poll_active;
 	bool state_poll_summary_done;

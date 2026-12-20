@@ -5053,6 +5053,15 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	dsp->fs_running_gate = true;
 	/* R4.6: state_poll defaults off (zero behaviour change). */
 	dsp->state_poll = false;
+	/* R4.7: dc_fix defaults off (R4.6 DC branch kept); HAL may set
+	 * this via the DSP Debug Dc Fix control. */
+	dsp->dc_fix = false;
+	/* R4.7: pll_force defaults on (R4.6 set_sysclk bit16 write
+	 * kept); HAL may clear this via the DSP Debug Pll Force
+	 * control.  The probe-time set_pdata bit16 write is removed
+	 * unconditionally (stock never writes bit16 at probe), so
+	 * pll_force=1 takes effect at the first set_sysclk. */
+	dsp->pll_force = true;
 	INIT_DELAYED_WORK(&dsp->state_poll_work, wm_adsp_state_poll_work);
 	dsp->state_poll_work_init = true;
 	return 0;

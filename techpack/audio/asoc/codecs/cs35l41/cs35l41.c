@@ -1005,6 +1005,66 @@ static int cs35l41_dsp_state_poll_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+static int cs35l41_dsp_dc_fix_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.dc_fix ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_dc_fix_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.dc_fix = v;
+	dev_info(cs35l41->dev,
+		"DSP debug dc_fix=%ld (applies next IRQ1_STATUS2 bit21)\n", v);
+	return 0;
+}
+
+static int cs35l41_dsp_pll_force_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.pll_force ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_pll_force_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.pll_force = v;
+	dev_info(cs35l41->dev,
+		"DSP debug pll_force=%ld (applies next set_sysclk/hw_params)\n", v);
+	return 0;
+}
+
 /*
  * Read-only DSP/amp status controls.  These exist so a DSP
  * bring-up test can read state with tinymix without writing any
@@ -2337,6 +2397,12 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug State Poll", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_state_poll_get,
 				cs35l41_dsp_state_poll_put),
+			SOC_SINGLE_EXT("DSP Debug Dc Fix", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_dc_fix_get,
+				cs35l41_dsp_dc_fix_put),
+			SOC_SINGLE_EXT("DSP Debug Pll Force", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_pll_force_get,
+				cs35l41_dsp_pll_force_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
@@ -2655,7 +2721,14 @@ static irqreturn_t cs35l41_irq(int irq, void *data)
 				   CS35L41_OTP_BOOT_DONE);
 	}
 
-	if (status[1] & (1 << CS35L41_DSP_VIRT2_MBOX_SHIFT)) {
+	/* R4.7 dc_fix=1: skip the whole legacy DC branch for bit21
+	 * (no IRQ1_MASK2 write, no bit21 clear, no "DC current
+	 * detected" log; stock has no DC branch and never consumes
+	 * bit21 here).  VPBR handling above, the fault recorder and
+	 * all other IRQ handling are unchanged, and no MASK register
+	 * is touched by the switch itself. */
+	if ((status[1] & (1 << CS35L41_DSP_VIRT2_MBOX_SHIFT)) &&
+	    !cs35l41->dsp.dc_fix) {
 		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK2, 0xFFFFFFFF);
 		regmap_write(cs35l41->regmap, CS35L41_IRQ1_STATUS2,
 			     1 << CS35L41_DSP_VIRT2_MBOX_SHIFT);
@@ -3353,9 +3426,17 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 	regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 			   CS35L41_PLL_CLK_EN_MASK,
 			   1 << CS35L41_PLL_CLK_EN_SHIFT);
-	regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
-			   CS35L41_PLL_FORCE_EN_MASK,
-			   1 << CS35L41_PLL_FORCE_EN_SHIFT);
+	/* R4.7 pll_force: PLL_FORCE_EN (bit16) is included in the
+	 * set_sysclk PLL_CLK_CTRL programming only when the switch
+	 * is on (default, R4.6 hw_params behaviour); with
+	 * pll_force=0 set_sysclk never writes bit16.  The writes
+	 * above are the existing update_bits sequence (not a
+	 * full-register write), so every other bit is preserved
+	 * exactly as before. */
+	if (cs35l41->dsp.pll_force)
+		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+				   CS35L41_PLL_FORCE_EN_MASK,
+				   1 << CS35L41_PLL_FORCE_EN_SHIFT);
 
 	cs35l41->extclk_freq = freq;
 
@@ -3660,9 +3741,13 @@ static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 				CS35L41_CH_WKFET_THLD_MASK,
 				classh->classh_wk_fet_thld
 					<< CS35L41_CH_WKFET_THLD_SHIFT);
-		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
-				   CS35L41_PLL_FORCE_EN_MASK,
-				   1 << CS35L41_PLL_FORCE_EN_SHIFT);
+		/* R4.7 deviation (documented): the probe-time
+		 * PLL_FORCE_EN (bit16) write that stood here is
+		 * removed in both pll_force groups (stock never
+		 * writes bit16).  pll_force=1 therefore takes
+		 * effect only at the first component_set_sysclk
+		 * (hw_params), so a preload-path RESUME before any
+		 * hw_params sees bit16=0 in all groups. */
 	}
 
 	return 0;
