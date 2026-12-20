@@ -2814,6 +2814,7 @@ void wm_adsp_state_poll_start(struct wm_adsp *dsp, unsigned int cycle,
 	dsp->state_poll_active = true;
 	schedule_delayed_work(&dsp->state_poll_work, 0);
 }
+EXPORT_SYMBOL_GPL(wm_adsp_state_poll_start);
 
 void wm_adsp_state_poll_cancel(struct wm_adsp *dsp)
 {
@@ -2829,6 +2830,7 @@ void wm_adsp_state_poll_cancel(struct wm_adsp *dsp)
 	    !dsp->state_poll_summary_done)
 		wm_adsp_state_poll_print_summary(dsp, "cancelled");
 }
+EXPORT_SYMBOL_GPL(wm_adsp_state_poll_cancel);
 
 static void wm_adsp_ctl_fixup_base(struct wm_adsp *dsp,
 				   const struct wm_adsp_alg_region *alg_region)
