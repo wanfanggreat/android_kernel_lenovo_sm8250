@@ -339,6 +339,15 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		cs35l41->dsp_power_cycle++;
+		/* R4.6 state_poll: fresh timestamp set for this cycle so a
+		 * retained (non-cold) cycle cannot inherit a stale
+		 * CORE_EN time from a previous cold start. */
+		if (cs35l41->dsp.state_poll) {
+			cs35l41->dsp.state_poll_core_en_ts = ktime_set(0, 0);
+			cs35l41->dsp.state_poll_resume_cmd_ts = ktime_set(0, 0);
+			cs35l41->dsp.state_poll_ack_start_ts = ktime_set(0, 0);
+			cs35l41->dsp.state_poll_ack_end_ts = ktime_set(0, 0);
+		}
 		if (!cs35l41->halo_booted || !cs35l41->dsp.booted) {
 			ret = wm_halo_event(w, kcontrol, event);
 			if (ret) {
@@ -434,6 +443,13 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				"CSPL mailbox start: sts=%u cmd=%d ret=%d cycle=%u\n",
 				fw_status, mboxcmd, ret,
 					cs35l41->dsp_power_cycle);
+			/* R4.6 state_poll: sample CSPL state for 250ms
+			 * starting now, on both success and failure (a
+			 * timed-out RESUME is exactly what must be timed).
+			 * No-op when state_poll=0. */
+			wm_adsp_state_poll_start(&cs35l41->dsp,
+						 cs35l41->dsp_power_cycle,
+						 cs35l41->extclk_freq);
 			if (ret) {
 				dev_err(cs35l41->dev,
 					"CSPL mailbox start failed (sts=%u cmd=%d): %d\n",
@@ -959,6 +975,36 @@ static int cs35l41_dsp_fs_running_gate_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+static int cs35l41_dsp_state_poll_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.state_poll ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_state_poll_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.state_poll = v;
+	dev_info(cs35l41->dev,
+		"DSP debug state_poll=%ld (applies next DSP power-up)\n", v);
+	return 0;
+}
+
 /*
  * Read-only DSP/amp status controls.  These exist so a DSP
  * bring-up test can read state with tinymix without writing any
@@ -1216,6 +1262,10 @@ static int cs35l41_amp_reset_member_restore(
 {
 	int ret = 0, attempt, timeout;
 	unsigned int val = 0;
+
+	/* R4.6: a fault reset must not leave a state poll sampling
+	 * across the reset pulse. */
+	wm_adsp_state_poll_cancel(&cs35l41->dsp);
 
 	timeout = 100;
 	do {
@@ -1919,6 +1969,19 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 
 	cmd_ret = regmap_write(cs35l41->regmap, CS35L41_CSPL_MBOX_CMD_DRV,
 					cmd);
+	/* R4.6 state_poll: timestamp the start-command write itself
+	 * (start commands only, so a PAUSE/NONE inside the poll
+	 * window cannot overwrite them). */
+	if (cs35l41->dsp.state_poll &&
+	    (cmd == CSPL_MBOX_CMD_RESUME || cmd == CSPL_MBOX_CMD_REINIT)) {
+		cs35l41->dsp.state_poll_resume_cmd_ts = ktime_get();
+		if (cmd == CSPL_MBOX_CMD_RESUME)
+			dev_info(cs35l41->dev,
+				 "CSPLPOLL resume_cmd_ts_ms=%lld cmd=%d\n",
+				 (long long)ktime_to_ms(
+					 cs35l41->dsp.state_poll_resume_cmd_ts),
+				 cmd);
+	}
 	if (cmd_ret < 0) {
 		if (!first_ret)
 			first_ret = cmd_ret;
@@ -1927,6 +1990,10 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			cmd, cmd_ret);
 	} else {
 		/* Poll for DSP ACK */
+		if (cs35l41->dsp.state_poll &&
+		    (cmd == CSPL_MBOX_CMD_RESUME ||
+		     cmd == CSPL_MBOX_CMD_REINIT))
+			cs35l41->dsp.state_poll_ack_start_ts = ktime_get();
 		for (i = 0; i < ack_polls_max; i++) {
 			ack_polls++;
 			usleep_range(1000, 1010);
@@ -1949,6 +2016,11 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 				break;
 			}
 		}
+
+		if (cs35l41->dsp.state_poll &&
+		    (cmd == CSPL_MBOX_CMD_RESUME ||
+		     cmd == CSPL_MBOX_CMD_REINIT))
+			cs35l41->dsp.state_poll_ack_end_ts = ktime_get();
 
 		if (!ack)
 			dev_err(cs35l41->dev,
@@ -2262,6 +2334,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Fs Running Gate", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_fs_running_gate_get,
 				cs35l41_dsp_fs_running_gate_put),
+			SOC_SINGLE_EXT("DSP Debug State Poll", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_state_poll_get,
+				cs35l41_dsp_state_poll_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
@@ -2688,6 +2763,9 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 					1 << CS35L41_AMP_MUTE_SHIFT);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
+		/* R4.6: stop any in-flight state poll before the PAUSE
+		 * transaction below (prints the cancelled summary). */
+		wm_adsp_state_poll_cancel(&cs35l41->dsp);
 		if (cs35l41->dsp.running && cs35l41->pcm_source_dsp) {
 			/* Stock POST_PMD does not mask IRQ1 here; the
 			 * mailbox helper unmasks/remasks IRQ2 itself. */

@@ -23,6 +23,7 @@
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/workqueue.h>
 #include <linux/debugfs.h>
 #include <sound/core.h>
@@ -2632,6 +2633,203 @@ static void wm_adsp_diag_cspl(struct wm_adsp *dsp, const char *node)
 
 EXPORT_SYMBOL_GPL(wm_adsp_read_ctl);
 
+/*
+ * R4.6 state_poll diagnostics.  When dsp->state_poll is set,
+ * cs35l41_dsp_load_ev schedules this per-amp delayed work right
+ * after the start mailbox command returns (success or failure).
+ * The work samples CSPL_STATE, CSPL_ERRORNO, CSPL_MBOX_STS,
+ * IRQ1_STATUS2 (ACK sticky bit21, read-only -- never cleared
+ * here, and the mailbox helper has already finished by then)
+ * and PWR_CTRL1 GLOBAL_EN every ~5ms for 250ms into a fixed
+ * cache, then prints one consolidated summary.  That is 5 bus
+ * reads per sample (plus 2 one-off reads at summary time) and
+ * nothing when the switch is off.  CORE_EN / RESUME cmd / ACK
+ * poll timestamps are recorded by wm_halo_event() and the
+ * mailbox helper when the switch is on.
+ */
+static bool wm_adsp_state_poll_ts_unset(ktime_t ts)
+{
+	return ktime_compare(ts, ktime_set(0, 0)) == 0;
+}
+
+static long long wm_adsp_state_poll_rel_ms(ktime_t ts, ktime_t base)
+{
+	if (wm_adsp_state_poll_ts_unset(ts) ||
+	    wm_adsp_state_poll_ts_unset(base))
+		return -1;
+	return (long long)ktime_to_ms(ktime_sub(ts, base));
+}
+
+static void wm_adsp_state_poll_print_summary(struct wm_adsp *dsp,
+					     const char *reason)
+{
+	struct wm_adsp_state_poll_sample *first, *last, *s;
+	ktime_t base = dsp->state_poll_core_en_ts;
+	ktime_t change_base = dsp->state_poll_resume_cmd_ts;
+	long long first_sts_ms = -1, first_state_ms = -1;
+	long long first_errorno_ms = -1, first_ack_ms = -1;
+	unsigned int i, err_samples = 0;
+	unsigned int pwr = 0, pll = 0;
+	int pwr_ret, pll_ret;
+
+	if (!dsp->state_poll_nsamples || dsp->state_poll_summary_done)
+		return;
+	dsp->state_poll_summary_done = true;
+
+	if (wm_adsp_state_poll_ts_unset(base))
+		base = dsp->state_poll_resume_cmd_ts;
+	if (wm_adsp_state_poll_ts_unset(base))
+		base = dsp->state_poll_start_ts;
+	if (wm_adsp_state_poll_ts_unset(change_base))
+		change_base = base;
+
+	first = &dsp->state_poll_samples[0];
+	last = &dsp->state_poll_samples[dsp->state_poll_nsamples - 1];
+
+	for (i = 0; i < dsp->state_poll_nsamples; i++) {
+		s = &dsp->state_poll_samples[i];
+		if (s->state_ret || s->errorno_ret || s->sts_ret ||
+		    s->irq_ret || s->pwr_ret)
+			err_samples++;
+		if (first_ack_ms < 0 && s->irq_ret == 0 &&
+		    (s->irq1_status2 & (1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT)))
+			first_ack_ms = wm_adsp_state_poll_rel_ms(s->ts,
+								 change_base);
+		if (i == 0)
+			continue;
+		if (first_sts_ms < 0 && s->sts_ret == 0 && first->sts_ret == 0 &&
+		    s->sts != first->sts)
+			first_sts_ms = wm_adsp_state_poll_rel_ms(s->ts,
+								 change_base);
+		if (first_state_ms < 0 && s->state_ret == 0 &&
+		    first->state_ret == 0 && s->state != first->state)
+			first_state_ms = wm_adsp_state_poll_rel_ms(s->ts,
+								   change_base);
+		if (first_errorno_ms < 0 && s->errorno_ret == 0 &&
+		    first->errorno_ret == 0 && s->errorno != first->errorno)
+			first_errorno_ms = wm_adsp_state_poll_rel_ms(s->ts,
+								     change_base);
+	}
+
+	pwr_ret = regmap_read(dsp->regmap, CS35L41_PWR_CTRL1, &pwr);
+	pll_ret = regmap_read(dsp->regmap, CS35L41_PLL_CLK_CTRL, &pll);
+
+	adsp_info(dsp,
+		  "CSPLPOLL reason=%s cycle=%u fw=%d nsamples=%u err_samples=%u extclk_freq=%d running=%d booted=%d window_ms=%lld\n",
+		  reason, dsp->state_poll_cycle, dsp->fw,
+		  dsp->state_poll_nsamples, err_samples,
+		  dsp->state_poll_extclk_freq, dsp->running, dsp->booted,
+		  wm_adsp_state_poll_rel_ms(last->ts,
+					    dsp->state_poll_start_ts));
+	adsp_info(dsp,
+		  "CSPLPOLL times_ms rel_base: core_en=%lld resume_cmd=%lld ack_start=%lld ack_end=%lld first_sample=%lld last_sample=%lld\n",
+		  wm_adsp_state_poll_rel_ms(dsp->state_poll_core_en_ts, base),
+		  wm_adsp_state_poll_rel_ms(dsp->state_poll_resume_cmd_ts, base),
+		  wm_adsp_state_poll_rel_ms(dsp->state_poll_ack_start_ts, base),
+		  wm_adsp_state_poll_rel_ms(dsp->state_poll_ack_end_ts, base),
+		  wm_adsp_state_poll_rel_ms(first->ts, base),
+		  wm_adsp_state_poll_rel_ms(last->ts, base));
+	adsp_info(dsp,
+		  "CSPLPOLL first_change_ms rel_resume_cmd: sts=%lld state=%lld errorno=%lld ack_sticky=%lld final_sts=0x%x final_state=0x%x final_errorno=0x%x final_irq1_status2=0x%x final_global_en=%u last_ret=%d/%d/%d/%d/%d global_en_read=%u(%d) pll_force=%u(%d)\n",
+		  first_sts_ms, first_state_ms, first_errorno_ms, first_ack_ms,
+		  last->sts, last->state, last->errorno, last->irq1_status2,
+		  last->global_en, last->state_ret, last->errorno_ret,
+		  last->sts_ret, last->irq_ret, last->pwr_ret,
+		  (pwr & CS35L41_GLOBAL_EN_MASK) ? 1 : 0, pwr_ret,
+		  (pll & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0, pll_ret);
+}
+
+static void wm_adsp_state_poll_take_sample(struct wm_adsp *dsp)
+{
+	struct wm_adsp_state_poll_sample *s;
+	s32 state = 0, errorno = 0;
+	unsigned int sts = 0xFFFFFFFF, irq = 0, pwr = 0;
+
+	if (dsp->state_poll_nsamples >= WM_ADSP_STATE_POLL_MAX_SAMPLES)
+		return;
+
+	s = &dsp->state_poll_samples[dsp->state_poll_nsamples];
+	s->ts = ktime_get();
+	s->state_ret = wm_adsp_read_ctl(dsp, "CSPL_STATE", &state,
+					sizeof(state));
+	s->state = be32_to_cpu(state);
+	s->errorno_ret = wm_adsp_read_ctl(dsp, "CSPL_ERRORNO", &errorno,
+					  sizeof(errorno));
+	s->errorno = be32_to_cpu(errorno);
+	s->sts_ret = regmap_read(dsp->regmap, CS35L41_CSPL_MBOX_STS, &sts);
+	s->sts = sts;
+	s->irq_ret = regmap_read(dsp->regmap, CS35L41_IRQ1_STATUS2, &irq);
+	s->irq1_status2 = irq;
+	s->pwr_ret = regmap_read(dsp->regmap, CS35L41_PWR_CTRL1, &pwr);
+	s->global_en = (pwr & CS35L41_GLOBAL_EN_MASK) ? 1 : 0;
+	dsp->state_poll_nsamples++;
+}
+
+static void wm_adsp_state_poll_work(struct work_struct *work)
+{
+	struct delayed_work *dwork = to_delayed_work(work);
+	struct wm_adsp *dsp = container_of(dwork, struct wm_adsp,
+					   state_poll_work);
+	bool buffer_full;
+	ktime_t deadline;
+
+	if (!dsp->state_poll_active)
+		return;
+
+	wm_adsp_state_poll_take_sample(dsp);
+
+	/* Cancelled concurrently: the cancel path prints the summary. */
+	if (!dsp->state_poll_active)
+		return;
+
+	buffer_full = dsp->state_poll_nsamples >=
+		      WM_ADSP_STATE_POLL_MAX_SAMPLES;
+	deadline = ktime_add_ms(dsp->state_poll_start_ts,
+				WM_ADSP_STATE_POLL_WINDOW_MS);
+	if (buffer_full || ktime_compare(ktime_get(), deadline) >= 0) {
+		dsp->state_poll_active = false;
+		wm_adsp_state_poll_print_summary(dsp,
+			buffer_full ? "buffer_full" : "window_end");
+		return;
+	}
+
+	schedule_delayed_work(&dsp->state_poll_work,
+			      msecs_to_jiffies(WM_ADSP_STATE_POLL_INTERVAL_MS));
+}
+
+void wm_adsp_state_poll_start(struct wm_adsp *dsp, unsigned int cycle,
+			      int extclk_freq)
+{
+	if (!dsp->state_poll || !dsp->state_poll_work_init)
+		return;
+
+	cancel_delayed_work_sync(&dsp->state_poll_work);
+	dsp->state_poll_active = false;
+	memset(dsp->state_poll_samples, 0, sizeof(dsp->state_poll_samples));
+	dsp->state_poll_nsamples = 0;
+	dsp->state_poll_cycle = cycle;
+	dsp->state_poll_extclk_freq = extclk_freq;
+	dsp->state_poll_start_ts = ktime_get();
+	dsp->state_poll_summary_done = false;
+	dsp->state_poll_active = true;
+	schedule_delayed_work(&dsp->state_poll_work, 0);
+}
+
+void wm_adsp_state_poll_cancel(struct wm_adsp *dsp)
+{
+	bool was_active;
+
+	if (!dsp->state_poll_work_init)
+		return;
+
+	was_active = dsp->state_poll_active;
+	dsp->state_poll_active = false;
+	cancel_delayed_work_sync(&dsp->state_poll_work);
+	if (was_active && dsp->state_poll_nsamples &&
+	    !dsp->state_poll_summary_done)
+		wm_adsp_state_poll_print_summary(dsp, "cancelled");
+}
+
 static void wm_adsp_ctl_fixup_base(struct wm_adsp *dsp,
 				   const struct wm_adsp_alg_region *alg_region)
 {
@@ -4283,6 +4481,13 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		if (ret != 0)
 			goto err;
 
+		if (dsp->state_poll) {
+			dsp->state_poll_core_en_ts = ktime_get();
+			adsp_info(dsp, "CSPLPOLL core_en_ts_ms=%lld\n",
+				  (long long)ktime_to_ms(
+					  dsp->state_poll_core_en_ts));
+		}
+
 		if (dsp->firmwares[dsp->fw].num_caps != 0) {
 			ret = wm_adsp_buffer_init(dsp);
 			if (ret < 0)
@@ -4307,6 +4512,10 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		mutex_unlock(&dsp->pwr_lock);
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
+		/* R4.6: stop any in-flight state poll before the core
+		 * stop below (prints the cancelled summary if it took
+		 * samples); no-op when state_poll never ran. */
+		wm_adsp_state_poll_cancel(dsp);
 		/*
 		 * Stock wm_halo_event event 4 first walks enabled acked
 		 * controls and sends them event 1.  The shipped
@@ -4840,6 +5049,10 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * Enable edge; HAL may clear this via the DSP Debug Fs Running
 	 * Gate control. */
 	dsp->fs_running_gate = true;
+	/* R4.6: state_poll defaults off (zero behaviour change). */
+	dsp->state_poll = false;
+	INIT_DELAYED_WORK(&dsp->state_poll_work, wm_adsp_state_poll_work);
+	dsp->state_poll_work_init = true;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_halo_init);
@@ -4862,6 +5075,9 @@ EXPORT_SYMBOL_GPL(wm_vpu_init);
 void wm_adsp2_remove(struct wm_adsp *dsp)
 {
 	struct wm_coeff_ctl *ctl;
+
+	/* R4.6: unload must not leave a state poll running. */
+	wm_adsp_state_poll_cancel(dsp);
 
 	while (!list_empty(&dsp->ctl_list)) {
 		ctl = list_first_entry(&dsp->ctl_list, struct wm_coeff_ctl,

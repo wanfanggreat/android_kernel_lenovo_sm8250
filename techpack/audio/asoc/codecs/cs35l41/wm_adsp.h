@@ -13,6 +13,8 @@
 #ifndef __WM_ADSP_H
 #define __WM_ADSP_H
 
+#include <linux/ktime.h>
+#include <linux/workqueue.h>
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/compress_driver.h>
@@ -77,6 +79,28 @@ struct wm_adsp_fw_defs {
 	bool voice_trigger;
 };
 
+/* R4.6 state_poll diagnostics: ~5ms samples for 250ms after a
+ * start mailbox command, cached here and summarised once at the
+ * end of the window (or on cancel).  All reads are read-only;
+ * the IRQ1_STATUS2 ACK sticky is never cleared by the poller. */
+#define WM_ADSP_STATE_POLL_MAX_SAMPLES 64
+#define WM_ADSP_STATE_POLL_INTERVAL_MS 5
+#define WM_ADSP_STATE_POLL_WINDOW_MS 250
+
+struct wm_adsp_state_poll_sample {
+	ktime_t ts;
+	int state;
+	int errorno;
+	unsigned int sts;
+	unsigned int irq1_status2;
+	unsigned int global_en;
+	int state_ret;
+	int errorno_ret;
+	int sts_ret;
+	int irq_ret;
+	int pwr_ret;
+};
+
 struct wm_adsp {
 	const char *part;
 	const char *name;
@@ -130,6 +154,23 @@ struct wm_adsp {
 	 * (no running gate, download on the 0->1 edge even before
 	 * running, provided the firmware coeff controls exist). */
 	bool fs_running_gate;
+	/* R4.6 diagnostics switch: 1 = run the post-RESUME state poll
+	 * described above; 0 (default) = zero behaviour change. */
+	bool state_poll;
+	bool state_poll_work_init;
+	bool state_poll_active;
+	bool state_poll_summary_done;
+	struct delayed_work state_poll_work;
+	unsigned int state_poll_nsamples;
+	unsigned int state_poll_cycle;
+	int state_poll_extclk_freq;
+	ktime_t state_poll_start_ts;
+	ktime_t state_poll_core_en_ts;
+	ktime_t state_poll_resume_cmd_ts;
+	ktime_t state_poll_ack_start_ts;
+	ktime_t state_poll_ack_end_ts;
+	struct wm_adsp_state_poll_sample
+		state_poll_samples[WM_ADSP_STATE_POLL_MAX_SAMPLES];
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;
@@ -282,5 +323,8 @@ int wm_adsp_write_ctl(struct wm_adsp *dsp, const char *name, const void *buf,
 		      size_t len);
 int wm_adsp_read_ctl(struct wm_adsp *dsp, const char *name, void *buf,
 		     size_t len);
+void wm_adsp_state_poll_start(struct wm_adsp *dsp, unsigned int cycle,
+			      int extclk_freq);
+void wm_adsp_state_poll_cancel(struct wm_adsp *dsp);
 
 #endif
