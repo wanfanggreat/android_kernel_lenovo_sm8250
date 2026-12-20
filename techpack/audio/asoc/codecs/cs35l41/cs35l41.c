@@ -1095,6 +1095,38 @@ static int cs35l41_dsp_virt2_read_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+static int cs35l41_dsp_mute_gate_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.mute_gate ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_mute_gate_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.mute_gate = v;
+	cs35l41->dsp.mute_gate_blocked = false;
+	dev_info(cs35l41->dev,
+		"DSP debug mute_gate=%ld (%s)\n", v,
+		v ? "CLOSED: DSP-path unmute blocked" : "OPEN: unmute passes");
+	return 0;
+}
+
 /*
  * Read-only DSP/amp status controls.  These exist so a DSP
  * bring-up test can read state with tinymix without writing any
@@ -2521,6 +2553,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Virt2 Read", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_virt2_read_get,
 				cs35l41_dsp_virt2_read_put),
+			SOC_SINGLE_EXT("DSP Debug Mute Gate", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_mute_gate_get,
+				cs35l41_dsp_mute_gate_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
@@ -3605,9 +3640,38 @@ static int cs35l41_digital_mute(struct snd_soc_dai *dai, int mute)
 {
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(dai->component);
+	bool gate_blocking = false;
 
 	dev_dbg(cs35l41->dev, "%s: %d\n", __func__, mute);
 	pr_debug("++++>CSPL: %s, mute = %d.\n", __func__, mute);
+
+	/* R4.7 mute gate (default CLOSED): an unmute request on the
+	 * DSP PCM path is forced back to mute while the gate is
+	 * closed.  Source selection uses pcm_source_dsp, the field
+	 * cs35l41_pcm_source_event() refreshes from DAC_PCM1_SRC
+	 * (0x32=DSP, 0x08=ASP) on every MainAMP DAPM event (the same
+	 * field the POST_PMD mailbox condition uses); it is refreshed
+	 * here as well so a PCM Source mux change that did not run a
+	 * MainAMP event cannot leave a stale DSP/ASP decision.
+	 * ASP source (pcm_source_dsp == false after refresh) is
+	 * never gated.  Release is a plain DSP Debug Mute Gate
+	 * kcontrol write -- no other kernel condition releases it. */
+	if (!mute && cs35l41->dsp.mute_gate) {
+		cs35l41_pcm_source_event(cs35l41);
+		if (cs35l41->pcm_source_dsp) {
+			mute = 1;
+			gate_blocking = true;
+		}
+	}
+	if (gate_blocking) {
+		if (!cs35l41->dsp.mute_gate_blocked) {
+			cs35l41->dsp.mute_gate_blocked = true;
+			dev_info(cs35l41->dev,
+				 "DSP mute gate blocking unmute\n");
+		}
+	} else {
+		cs35l41->dsp.mute_gate_blocked = false;
+	}
 
 	if (mute) {
 		regmap_update_bits(cs35l41->regmap, 0x6000, 0x7ff << 3,

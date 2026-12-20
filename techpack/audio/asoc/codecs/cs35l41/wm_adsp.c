@@ -5121,6 +5121,11 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	/* R4.7: virt2_read defaults off (zero behaviour change);
 	 * HAL may set this via the DSP Debug Virt2 Read control. */
 	dsp->virt2_read = false;
+	/* R4.7: mute_gate defaults CLOSED (1 = DSP-path unmute
+	 * blocked); the root verifier opens it via the DSP Debug
+	 * Mute Gate control. */
+	dsp->mute_gate = true;
+	dsp->mute_gate_blocked = false;
 	INIT_DELAYED_WORK(&dsp->state_poll_work, wm_adsp_state_poll_work);
 	dsp->state_poll_work_init = true;
 	return 0;

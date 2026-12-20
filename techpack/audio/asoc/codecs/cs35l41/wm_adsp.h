@@ -181,6 +181,15 @@ struct wm_adsp {
 	 * the extra HALO liveness reads in the state poll;
 	 * 0 (default) = zero behaviour change (no extra reads). */
 	bool virt2_read;
+	/* R4.7 safety gate: 1 (default, gate CLOSED) = force mute in
+	 * cs35l41_digital_mute when the amp PCM source is DSP,
+	 * blocking unmute; 0 = gate open, unmute passes.  ASP source
+	 * is never gated.  Released only by an explicit kcontrol
+	 * write; no other kernel condition releases it. */
+	bool mute_gate;
+	/* Set while the gate is actively blocking an unmute, so the
+	 * block is logged once per transition into blocked state. */
+	bool mute_gate_blocked;
 	bool state_poll_work_init;
 	bool state_poll_active;
 	bool state_poll_summary_done;
