@@ -1522,12 +1522,19 @@ static bool cs35l41_is_csplmboxsts_correct(enum cs35l41_cspl_mboxcmd cmd,
 }
 
 static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
-				   enum cs35l41_cspl_mboxcmd cmd)
+					enum cs35l41_cspl_mboxcmd cmd)
 {
 	int ret = 0;
+	int first_ret = 0;
+	int cmd_ret = 0;
+	int sts_ret = 0;
+	int mask_ret = 0;
 	unsigned int sts, i;
+	unsigned int first_sts = 0xFFFFFFFF;
+	unsigned int final_sts = 0xFFFFFFFF;
+	unsigned int polls = 0;
 	bool ack = false;
-	int sts_ret;
+	bool matched = false;
 
 	/* Refuse unknown commands without touching the bus; callers
 	 * only ever pass PAUSE/RESUME/REINIT/STOP_PRE_REINIT. */
@@ -1539,73 +1546,165 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	}
 
 	/* Reset DSP sticky bit */
-	regmap_write(cs35l41->regmap, CS35L41_IRQ2_STATUS2,
-		     1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT);
+	ret = regmap_write(cs35l41->regmap, CS35L41_IRQ2_STATUS2,
+					1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT);
+	if (ret < 0 && !first_ret)
+		first_ret = ret;
 
 	/* Reset AP sticky bit */
-	regmap_write(cs35l41->regmap, CS35L41_IRQ1_STATUS2,
-		     1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
+	ret = regmap_write(cs35l41->regmap, CS35L41_IRQ1_STATUS2,
+					1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
+	if (ret < 0 && !first_ret)
+		first_ret = ret;
 
 	/*
-	 * Set mailbox cmd
+	 * Set mailbox cmd.  From the unmask below until the single
+	 * remask site after the ACK poll, every exit path must
+	 * restore the IRQ2 mask (the R4.4 command-write early
+	 * return used to leak the unmasked state).
 	 */
 	/* Unmask DSP INT */
-	regmap_update_bits(cs35l41->regmap, CS35L41_IRQ2_MASK2,
-			   1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT, 0);
-	ret = regmap_write(cs35l41->regmap, CS35L41_CSPL_MBOX_CMD_DRV,
-		cmd);
-	if (ret < 0) {
+	ret = regmap_update_bits(cs35l41->regmap, CS35L41_IRQ2_MASK2,
+					1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT, 0);
+	if (ret < 0 && !first_ret)
+		first_ret = ret;
+
+	cmd_ret = regmap_write(cs35l41->regmap, CS35L41_CSPL_MBOX_CMD_DRV,
+					cmd);
+	if (cmd_ret < 0) {
+		if (!first_ret)
+			first_ret = cmd_ret;
 		dev_err(cs35l41->dev,
 			"Failed to write CSPL mailbox cmd %d: %d\n",
-			cmd, ret);
-		return ret;
-	}
-
-	/* Poll for DSP ACK */
-	for (i = 0; i < 5; i++) {
-		usleep_range(1000, 1010);
-		ret = regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS2, &sts);
-		if (ret < 0) {
-			dev_err(cs35l41->dev, "regmap_read failed (%d)\n", ret);
-			continue;
+			cmd, cmd_ret);
+	} else {
+		/* Poll for DSP ACK */
+		for (i = 0; i < 5; i++) {
+			usleep_range(1000, 1010);
+			ret = regmap_read(cs35l41->regmap,
+					CS35L41_IRQ1_STATUS2, &sts);
+			if (ret < 0) {
+				dev_err(cs35l41->dev,
+					"regmap_read failed (%d)\n", ret);
+				continue;
+			}
+			if (sts & (1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT)) {
+				dev_dbg(cs35l41->dev,
+					"%u: Received ACK in EINT for mbox cmd (%d)\n",
+					i, cmd);
+				regmap_write(cs35l41->regmap,
+						CS35L41_IRQ1_STATUS2,
+						1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
+				ack = true;
+				break;
+			}
 		}
-		if (sts & (1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT)) {
-			dev_dbg(cs35l41->dev,
-				"%u: Received ACK in EINT for mbox cmd (%d)\n",
-				i, cmd);
-			regmap_write(cs35l41->regmap, CS35L41_IRQ1_STATUS2,
-				     1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
-			ack = true;
-			break;
+
+		if (!ack)
+			dev_err(cs35l41->dev,
+				"Timout waiting for DSP to set mbox cmd\n");
+	}
+
+	/* Mask DSP INT (unified restore for every post-unmask path) */
+	mask_ret = regmap_update_bits(cs35l41->regmap,
+					CS35L41_IRQ2_MASK2,
+					1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT,
+					1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT);
+	if (mask_ret < 0)
+		dev_err(cs35l41->dev,
+			"Failed to restore IRQ2 mask (cmd=%d): %d\n",
+			cmd, mask_ret);
+
+	if (cmd_ret == 0) {
+		if (ack) {
+			/*
+			 * The firmware raises the ACK sticky bit before
+			 * it finishes updating CSPL_MBOX_STS (the R4.3
+			 * first PAUSE read back 0xFFFFFFFF ~1ms after
+			 * ACK).  Poll the status register only -- never
+			 * resend the command -- for up to ~20ms extra
+			 * until it matches the expected state.  First
+			 * read is immediate.
+			 */
+			for (i = 0; i <= 20; i++) {
+				sts_ret = regmap_read(cs35l41->regmap,
+						CS35L41_CSPL_MBOX_STS, &sts);
+				if (sts_ret < 0)
+					break;
+				polls++;
+				if (i == 0)
+					first_sts = sts;
+				final_sts = sts;
+				if (cs35l41_is_csplmboxsts_correct(
+						cmd,
+						(enum cs35l41_cspl_mboxstate)sts)) {
+					matched = true;
+					break;
+				}
+				if (i < 20)
+					usleep_range(1000, 1100);
+			}
+			if (sts_ret < 0) {
+				dev_err(cs35l41->dev,
+					"Failed to read CSPL_MBOX_STS: %d\n",
+					sts_ret);
+			} else {
+				if (final_sts <= CSPL_MBOX_STS_HIBERNATE)
+					cs35l41->cspl_sts_last = final_sts;
+				if (!matched)
+					dev_err(cs35l41->dev,
+						"Failed to set mailbox(cmd: %u, sts: %u)\n",
+						cmd, final_sts);
+			}
+		} else {
+			/* ACK timed out: one status read for cache and
+			 * diagnostics; a matching status must not turn
+			 * this into success. */
+			sts_ret = regmap_read(cs35l41->regmap,
+				CS35L41_CSPL_MBOX_STS, &sts);
+			if (sts_ret < 0) {
+				dev_err(cs35l41->dev,
+					"Failed to read CSPL_MBOX_STS: %d\n",
+					sts_ret);
+			} else {
+				polls = 1;
+				first_sts = sts;
+				final_sts = sts;
+				if (sts <= CSPL_MBOX_STS_HIBERNATE)
+					cs35l41->cspl_sts_last = sts;
+				if (!cs35l41_is_csplmboxsts_correct(
+						cmd,
+						(enum cs35l41_cspl_mboxstate)sts))
+					dev_err(cs35l41->dev,
+						"Failed to set mailbox(cmd: %u, sts: %u)\n",
+						cmd, sts);
+			}
 		}
 	}
 
-	if (!ack) {
-		dev_err(cs35l41->dev,
-			"Timout waiting for DSP to set mbox cmd\n");
-		ret = -ETIMEDOUT;
-	}
+	/* Priority: first bus error > STS read error > status
+	 * mismatch / ACK timeout > mask restore error. */
+	if (!first_ret && sts_ret < 0)
+		ret = sts_ret;
+	else if (!first_ret && cmd_ret == 0 && ack && !matched)
+		ret = -ENOMSG;
+	else if (!first_ret && cmd_ret == 0 && !ack)
+		ret = cs35l41_is_csplmboxsts_correct(
+				cmd,
+				(enum cs35l41_cspl_mboxstate)final_sts) ?
+			-ETIMEDOUT : -ENOMSG;
+	else
+		ret = first_ret;
+	if (!ret && mask_ret < 0)
+		ret = mask_ret;
 
-	/* Mask DSP INT */
-	regmap_update_bits(cs35l41->regmap, CS35L41_IRQ2_MASK2,
-			   1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT,
-			   1 << CS35L41_CSPL_MBOX_CMD_DRV_SHIFT);
-
-	sts_ret = regmap_read(cs35l41->regmap, CS35L41_CSPL_MBOX_STS, &sts);
-	if (sts_ret < 0) {
-		dev_err(cs35l41->dev,
-			"Failed to read CSPL_MBOX_STS: %d\n", sts_ret);
-		return sts_ret;
-	}
-	if (sts <= CSPL_MBOX_STS_HIBERNATE)
-		cs35l41->cspl_sts_last = sts;
-
-	if (!cs35l41_is_csplmboxsts_correct(cmd,
-					(enum cs35l41_cspl_mboxstate)sts)) {
-		dev_err(cs35l41->dev,
-			"Failed to set mailbox(cmd: %u, sts: %u)\n", cmd, sts);
-		return -ENOMSG;
-	}
+	dev_info(cs35l41->dev,
+		"CSPL mbox diag: cycle=%u cmd=%d ack=%d first_sts=0x%x "
+		"final_sts=0x%x polls=%u wait_ms=%u ret=%d first_ret=%d "
+		"mask_ret=%d\n",
+		cs35l41->dsp_power_cycle, cmd, ack ? 1 : 0,
+		first_sts, final_sts, polls, polls > 1 ? polls - 1 : 0,
+		ret, first_ret, mask_ret);
 
 	return ret;
 }
