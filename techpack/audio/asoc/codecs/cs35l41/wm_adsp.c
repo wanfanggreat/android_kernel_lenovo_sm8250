@@ -4195,22 +4195,29 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 
 		//wm_halo_apply_calibration(w);
 
-		adsp_dbg(dsp, "Setting RX rates.\n");
-		ret = wm_halo_set_rate_block(dsp, HALO_SAMPLE_RATE_RX1,
-					     dsp->n_rx_channels,
-					     dsp->rx_rate_cache);
-		if (ret) {
-			adsp_err(dsp, "Failed to set RX rates.\n");
-			goto err;
-		}
-
-		adsp_dbg(dsp, "Setting TX rates.\n");
-		ret = wm_halo_set_rate_block(dsp, HALO_SAMPLE_RATE_TX1,
-					     dsp->n_tx_channels,
-					     dsp->tx_rate_cache);
-		if (ret) {
-			adsp_err(dsp, "Failed to set TX rates.\n");
-			goto err;
+		if (dsp->rate_prewrite) {
+			adsp_dbg(dsp, "Setting RX rates.\n");
+			ret = wm_halo_set_rate_block(dsp, HALO_SAMPLE_RATE_RX1,
+				dsp->n_rx_channels,
+				dsp->rx_rate_cache);
+			if (ret) {
+				adsp_err(dsp, "Failed to set RX rates.\n");
+				goto err;
+			}
+			adsp_dbg(dsp, "Setting TX rates.\n");
+			ret = wm_halo_set_rate_block(dsp, HALO_SAMPLE_RATE_TX1,
+				dsp->n_tx_channels,
+				dsp->tx_rate_cache);
+			if (ret) {
+				adsp_err(dsp, "Failed to set TX rates.\n");
+				goto err;
+			}
+		} else {
+			adsp_info(dsp,
+				"HALO rate prewrite skipped (rate_prewrite=0, rx0=0x%x tx0=0x%x, n_rx=%u n_tx=%u)\n",
+				dsp->rx_rate_cache ? dsp->rx_rate_cache[0] : 0,
+				dsp->tx_rate_cache ? dsp->tx_rate_cache[0] : 0,
+				dsp->n_rx_channels, dsp->n_tx_channels);
 		}
 
 		ret = wm_halo_clear_stream_arb(dsp);
@@ -4767,6 +4774,9 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * so wm_halo_apply_calibration() writes nothing by default
 	 * and cannot clobber firmware/HAL calibration.
 	 */
+	/* R4.5 H1: default keeps the R4.4 rate-prewrite behaviour;
+	 * HAL may clear this via the DSP Debug Rate Prewrite control. */
+	dsp->rate_prewrite = true;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_halo_init);

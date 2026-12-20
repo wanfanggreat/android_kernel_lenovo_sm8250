@@ -113,6 +113,9 @@ struct wm_adsp {
 	bool cal_chksum_valid;
 	/* Set once any staged calibration value has been pushed. */
 	bool cal_pushed;
+	/* R4.5 H1 debug switch: 1 = legacy rate prewrite (default),
+	 * 0 = skip RX/TX rate prewrite in wm_halo_event. */
+	bool rate_prewrite;
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;

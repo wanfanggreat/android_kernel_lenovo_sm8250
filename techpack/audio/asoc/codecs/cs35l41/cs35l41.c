@@ -680,6 +680,36 @@ static int cs35l41_halo_booted_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+static int cs35l41_dsp_rate_prewrite_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.rate_prewrite ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_rate_prewrite_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.rate_prewrite = v;
+	dev_info(cs35l41->dev,
+		"DSP debug rate_prewrite=%ld (applies next DSP power-up)\n", v);
+	return 0;
+}
+
 /*
  * Read-only DSP/amp status controls.  These exist so a DSP
  * bring-up test can read state with tinymix without writing any
@@ -1889,6 +1919,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 		       cs35l41_fast_switch_en_get, cs35l41_fast_switch_en_put),
 	SOC_SINGLE_EXT("Firmware Reload Tuning", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_reload_tuning_get, cs35l41_reload_tuning_put),
+		SOC_SINGLE_EXT("DSP Debug Rate Prewrite", SND_SOC_NOPM, 0, 1, 0,
+			cs35l41_dsp_rate_prewrite_get,
+			cs35l41_dsp_rate_prewrite_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
