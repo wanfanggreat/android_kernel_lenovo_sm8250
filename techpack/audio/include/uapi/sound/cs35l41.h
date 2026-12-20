@@ -118,6 +118,9 @@ struct cs35l41_private {
 	struct soc_enum fast_switch_enum;
 	const char **fast_switch_names;
 	struct mutex rate_lock;
+	/* DSP1 power-cycle counter (POST_PMU count) for mailbox
+	 * diagnostics; incremented in cs35l41_dsp_load_ev. */
+	unsigned int dsp_power_cycle;
 };
 
 int cs35l41_probe(struct cs35l41_private *cs35l41,

@@ -116,9 +116,12 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
-		if (!cs35l41->halo_booted || !cs35l41->dsp.booted)
+		if (!cs35l41->halo_booted || !cs35l41->dsp.booted) {
+			if (cs35l41->halo_booted && !cs35l41->dsp.booted)
+				dev_warn(cs35l41->dev,
+					"DSP1 PRE_PMU: halo_booted set but dsp.booted clear; reloading firmware\n");
 			wm_halo_early_event(w, kcontrol, event);
-		else
+		} else
 			cs35l41->dsp.booted = true;
 
 		return 0;
@@ -145,7 +148,7 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 			wm_halo_early_event(w, kcontrol, event);
 			wm_halo_event(w, kcontrol, event);
 		} else {
-			dev_dbg(cs35l41->dev,
+			dev_info(cs35l41->dev,
 				"DSP1 PRE_PMD: halo_booted, keeping firmware loaded\n");
 		}
 	default:
@@ -181,7 +184,7 @@ cs35l41_cspl_cmd_for_status[CSPL_MBOX_STS_RDY_FOR_REINIT + 1] = {
  * context only (never IRQ or mixer-get paths).
  */
 static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
-				unsigned int *sts_out)
+				unsigned int *sts_out, unsigned int *polls_out)
 {
 	unsigned int sts;
 	int ret = 0;
@@ -193,11 +196,45 @@ static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
 					&sts);
 		if (ret == 0) {
 			*sts_out = sts;
-			if (sts <= CSPL_MBOX_STS_RDY_FOR_REINIT)
+			if (sts <= CSPL_MBOX_STS_RDY_FOR_REINIT) {
+				if (polls_out)
+					*polls_out = i + 1;
+				if (i > 0)
+					dev_info(cs35l41->dev,
+						"CSPL STS ready after %u polls (cycle %u): sts=0x%x\n",
+						i + 1, cs35l41->dsp_power_cycle, sts);
 				return 0;
+			}
 		}
 		if (i < 99)
 			usleep_range(1000, 1100);
+	}
+	{
+		s32 cspl_state = 0, cspl_errorno = 0;
+		unsigned int pwr = 0, pll = 0;
+		int state_ret, errorno_ret, pwr_ret, pll_ret;
+
+		state_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE",
+					&cspl_state, sizeof(s32));
+		errorno_ret = wm_adsp_read_ctl(&cs35l41->dsp,
+					"CSPL_ERRORNO", &cspl_errorno,
+					sizeof(s32));
+		pwr_ret = regmap_read(cs35l41->regmap, CS35L41_PWR_CTRL1,
+					&pwr);
+		pll_ret = regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+					&pll);
+		dev_err(cs35l41->dev,
+			"CSPL STS diag (cycle %u): last=0x%x bus_ret=%d polls=%u "
+			"halo_booted=%d dsp_booted=%d dsp_running=%d "
+			"global_en=%u(%d) pll_force=%u(%d) "
+			"cspl_state=0x%x(%d) cspl_errorno=0x%x(%d)\n",
+			cs35l41->dsp_power_cycle, *sts_out, ret, 100,
+			cs35l41->halo_booted, cs35l41->dsp.booted,
+			cs35l41->dsp.running,
+			(pwr & CS35L41_GLOBAL_EN_MASK) ? 1 : 0, pwr_ret,
+			(pll & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0, pll_ret,
+			be32_to_cpu(cspl_state), state_ret,
+			be32_to_cpu(cspl_errorno), errorno_ret);
 	}
 	return ret ? ret : -ETIMEDOUT;
 }
@@ -210,11 +247,13 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(component);
 	unsigned int fw_status = 0xFFFFFFFF;
+	unsigned int sts_polls = 0;
 	enum cs35l41_cspl_mboxcmd mboxcmd;
 	int ret = 0;
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
+		cs35l41->dsp_power_cycle++;
 		if (!cs35l41->halo_booted || !cs35l41->dsp.booted) {
 			ret = wm_halo_event(w, kcontrol, event);
 			if (ret) {
@@ -252,7 +291,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		 * the next power cycle or the fault-IRQ amp reset path.
 		 */
 		if (cs35l41->dsp.running) {
-			ret = cs35l41_cspl_wait_ready(cs35l41, &fw_status);
+			ret = cs35l41_cspl_wait_ready(cs35l41, &fw_status, &sts_polls);
 			if (ret) {
 				dev_err(cs35l41->dev,
 					"CSPL status not ready (last=0x%x): %d\n",
@@ -263,8 +302,9 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
 			dev_info(cs35l41->dev,
-				"CSPL mailbox start: sts=%u cmd=%d ret=%d\n",
-				fw_status, mboxcmd, ret);
+				"CSPL mailbox start: sts=%u cmd=%d ret=%d cycle=%u\n",
+				fw_status, mboxcmd, ret,
+					cs35l41->dsp_power_cycle);
 			if (ret) {
 				dev_err(cs35l41->dev,
 					"CSPL mailbox start failed (sts=%u cmd=%d): %d\n",
@@ -2195,8 +2235,9 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 			if (!ret && cs35l41->reload_tuning)
 				cs35l41->reload_tuning = false;
 			dev_info(cs35l41->dev,
-				 "CSPL mailbox stop: cmd=%d ret=%d\n",
-				 mboxcmd, ret);
+				 "CSPL mailbox stop: cmd=%d ret=%d cycle=%u\n",
+				mboxcmd, ret,
+					cs35l41->dsp_power_cycle);
 			regmap_write(cs35l41->regmap,
 				     CS35L41_DSP_VIRT1_MBOX_8, 0);
 		}
