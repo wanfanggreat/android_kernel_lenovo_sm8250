@@ -121,6 +121,9 @@ struct cs35l41_private {
 	/* DSP1 power-cycle counter (POST_PMU count) for mailbox
 	 * diagnostics; incremented in cs35l41_dsp_load_ev. */
 	unsigned int dsp_power_cycle;
+	/* R4.5 H2 debug switch: RESUME ACK budget in ms (5 or 20,
+	 * default 5); only cold-start RESUME may use 20. */
+	unsigned int dsp_resume_ack_ms;
 };
 
 int cs35l41_probe(struct cs35l41_private *cs35l41,

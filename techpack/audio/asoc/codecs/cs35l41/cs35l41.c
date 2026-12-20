@@ -101,7 +101,7 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 					int clk_id, int source,
 					unsigned int freq, int dir);
 static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
-				   enum cs35l41_cspl_mboxcmd cmd);
+				   enum cs35l41_cspl_mboxcmd cmd, bool cold_start);
 static int cs35l41_restore(struct cs35l41_private *cs35l41);
 static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41);
 static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41);
@@ -248,6 +248,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		snd_soc_component_get_drvdata(component);
 	unsigned int fw_status = 0xFFFFFFFF;
 	unsigned int sts_polls = 0;
+	bool cold_start = false;
 	enum cs35l41_cspl_mboxcmd mboxcmd;
 	int ret = 0;
 
@@ -264,6 +265,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				return ret;
 			}
 			cs35l41->halo_booted = true;
+			cold_start = true;
 			dev_info(cs35l41->dev,
 				 "HALO booted (fw=%d, running=%d)\n",
 				 cs35l41->dsp.fw, cs35l41->dsp.running);
@@ -300,7 +302,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			}
 			cs35l41->cspl_sts_last = fw_status;
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
-			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
+			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, cold_start);
 			dev_info(cs35l41->dev,
 				"CSPL mailbox start: sts=%u cmd=%d ret=%d cycle=%u\n",
 				fw_status, mboxcmd, ret,
@@ -707,6 +709,36 @@ static int cs35l41_dsp_rate_prewrite_put(struct snd_kcontrol *kcontrol,
 	cs35l41->dsp.rate_prewrite = v;
 	dev_info(cs35l41->dev,
 		"DSP debug rate_prewrite=%ld (applies next DSP power-up)\n", v);
+	return 0;
+}
+
+static int cs35l41_dsp_resume_ack_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp_resume_ack_ms;
+
+	return 0;
+}
+
+static int cs35l41_dsp_resume_ack_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 5 && v != 20)
+		return -EINVAL;
+	cs35l41->dsp_resume_ack_ms = v;
+	dev_info(cs35l41->dev,
+		"DSP debug resume_ack_ms=%ld (applies next DSP power-up)\n", v);
 	return 0;
 }
 
@@ -1552,7 +1584,7 @@ static bool cs35l41_is_csplmboxsts_correct(enum cs35l41_cspl_mboxcmd cmd,
 }
 
 static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
-					enum cs35l41_cspl_mboxcmd cmd)
+					enum cs35l41_cspl_mboxcmd cmd, bool cold_start)
 {
 	int ret = 0;
 	int first_ret = 0;
@@ -1565,6 +1597,15 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	unsigned int polls = 0;
 	bool ack = false;
 	bool matched = false;
+	unsigned int ack_polls_max;
+	unsigned int ack_polls = 0;
+	unsigned int ack_at = 0;
+
+	/* R4.5 H2: only a cold-start RESUME (firmware CORE_EN ran in
+	 * this same dsp_load_ev cycle) may use the extended ACK
+	 * budget; everything else keeps the stock 5-poll window. */
+	ack_polls_max = (cold_start &&
+		cs35l41->dsp_resume_ack_ms == 20) ? 20 : 5;
 
 	/* Refuse unknown commands without touching the bus; callers
 	 * only ever pass PAUSE/RESUME/REINIT/STOP_PRE_REINIT. */
@@ -1609,7 +1650,8 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			cmd, cmd_ret);
 	} else {
 		/* Poll for DSP ACK */
-		for (i = 0; i < 5; i++) {
+		for (i = 0; i < ack_polls_max; i++) {
+			ack_polls++;
 			usleep_range(1000, 1010);
 			ret = regmap_read(cs35l41->regmap,
 					CS35L41_IRQ1_STATUS2, &sts);
@@ -1626,6 +1668,7 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 						CS35L41_IRQ1_STATUS2,
 						1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
 				ack = true;
+				ack_at = ack_polls;
 				break;
 			}
 		}
@@ -1731,10 +1774,12 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	dev_info(cs35l41->dev,
 		"CSPL mbox diag: cycle=%u cmd=%d ack=%d first_sts=0x%x "
 		"final_sts=0x%x polls=%u wait_ms=%u ret=%d first_ret=%d "
-		"mask_ret=%d\n",
+		"mask_ret=%d cold=%d ack_polls=%u ack_at=%u ack_max=%u\n",
 		cs35l41->dsp_power_cycle, cmd, ack ? 1 : 0,
 		first_sts, final_sts, polls, polls > 1 ? polls - 1 : 0,
-		ret, first_ret, mask_ret);
+		ret, first_ret, mask_ret,
+			cold_start ? 1 : 0, ack_polls, ack_at,
+			ack_polls_max);
 
 	return ret;
 }
@@ -1922,6 +1967,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 		SOC_SINGLE_EXT("DSP Debug Rate Prewrite", SND_SOC_NOPM, 0, 1, 0,
 			cs35l41_dsp_rate_prewrite_get,
 			cs35l41_dsp_rate_prewrite_put),
+			SOC_SINGLE_EXT("DSP Debug Resume Ack Ms", SND_SOC_NOPM, 0, 20, 0,
+				cs35l41_dsp_resume_ack_get,
+				cs35l41_dsp_resume_ack_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
@@ -2360,7 +2408,8 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 			} else {
 				mboxcmd = CSPL_MBOX_CMD_PAUSE;
 			}
-			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
+			/* POST_PMD is never a cold start: stock 5-poll ACK window. */
+			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, false);
 			/* Consume reload_tuning only on success so a
 			 * failed STOP_PRE_REINIT keeps its intent for
 			 * the next cycle instead of degrading to PAUSE. */
@@ -3954,6 +4003,7 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	cs35l41->hibernate_state = CS35L41_HIBERNATE_INCOMPATIBLE;
 	cs35l41->hibernate_force_wake = false;
 	cs35l41->cspl_sts_last = -1;
+	cs35l41->dsp_resume_ack_ms = 5;
 	/* -1 sentinels for the restore() guards (stock inits these
 	 * to -1 for B2; unify for all revisions so restore() never
 	 * programs an unset cached field).
