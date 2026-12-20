@@ -1127,6 +1127,16 @@ static int cs35l41_dsp_mute_gate_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/*
+ * R4.8 final: writing 0 (open) is FORBIDDEN in this build.  The
+ * gate is permanently closed -- this put is the single userspace
+ * entry point for the gate, so rejecting here means no userspace
+ * path (tinymix, mixer ctl, exp tool copies) can open it.  A 0
+ * write is rejected with -EPERM, logged once per device, and
+ * the gate stays closed (readback always 1: the field is set
+ * true at init and can never become false).  Writing 1 remains
+ * OK and idempotent.  Enforcement itself (blocking/force-muted
+ * funnel, ASP unaffected) is unchanged. */
 static int cs35l41_dsp_mute_gate_put(struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
 {
@@ -1138,11 +1148,18 @@ static int cs35l41_dsp_mute_gate_put(struct snd_kcontrol *kcontrol,
 
 	if (v != 0 && v != 1)
 		return -EINVAL;
-	cs35l41->dsp.mute_gate = v;
+	if (v == 0) {
+		if (!cs35l41->dsp.mute_gate_release_logged) {
+			cs35l41->dsp.mute_gate_release_logged = true;
+			dev_warn(cs35l41->dev,
+				 "mute gate release disabled in this build: gate held closed\n");
+		}
+		return -EPERM;
+	}
+	cs35l41->dsp.mute_gate = true;
 	cs35l41->dsp.mute_gate_blocked = false;
 	dev_info(cs35l41->dev,
-		"DSP debug mute_gate=%ld (%s)\n", v,
-		v ? "CLOSED: DSP-path unmute blocked" : "OPEN: unmute passes");
+		"DSP debug mute_gate=1 (CLOSED: DSP-path unmute blocked)\n");
 	return 0;
 }
 
