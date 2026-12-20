@@ -4829,6 +4829,9 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	/* R4.5 H1: default keeps the R4.4 rate-prewrite behaviour;
 	 * HAL may clear this via the DSP Debug Rate Prewrite control. */
 	dsp->rate_prewrite = true;
+	/* R4.6: default keeps the R4.5 pre-RESUME MBOX_8 write; HAL may
+	 * clear this via the DSP Debug W1 Prewrite control. */
+	dsp->w1_prewrite = true;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_halo_init);

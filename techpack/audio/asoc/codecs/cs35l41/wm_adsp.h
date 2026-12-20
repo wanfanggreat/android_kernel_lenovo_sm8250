@@ -116,6 +116,10 @@ struct wm_adsp {
 	/* R4.5 H1 debug switch: 1 = legacy rate prewrite (default),
 	 * 0 = skip RX/TX rate prewrite in wm_halo_event. */
 	bool rate_prewrite;
+	/* R4.6 debug switch: 1 = pre-RESUME DSP_VIRT1_MBOX_8 write in
+	 * cs35l41_dsp_load_ev (default, R4.5 behaviour), 0 = skip it
+	 * (stock writes that mailbox only after the handshake). */
+	bool w1_prewrite;
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;

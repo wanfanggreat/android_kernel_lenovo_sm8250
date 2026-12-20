@@ -341,11 +341,21 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				 "HALO booted (fw=%d, running=%d)\n",
 				 cs35l41->dsp.fw, cs35l41->dsp.running);
 			/* mixer_paths 在 PCM 打开前就写了 AMP Enable Switch，
-			 * 那时 DSP 还没起来，put 只缓存没写寄存器，这里补写。 */
-			if (cs35l41->amp_enable)
-				regmap_write(cs35l41->regmap,
-					     CS35L41_DSP_VIRT1_MBOX_8,
-					     cs35l41->amp_enable);
+			 * 那时 DSP 还没起来，put 只缓存没写寄存器，这里补写。
+			 * R4.6: w1_prewrite=0 skips this pre-RESUME write
+			 * (stock writes MBOX_8 only in MainAMP POST_PMU,
+			 * after the mailbox handshake).  The MainAMP
+			 * POST_PMU write itself is untouched. */
+			if (cs35l41->amp_enable) {
+				if (cs35l41->dsp.w1_prewrite)
+					regmap_write(cs35l41->regmap,
+						     CS35L41_DSP_VIRT1_MBOX_8,
+						     cs35l41->amp_enable);
+				else
+					dev_info(cs35l41->dev,
+						"DSP debug w1_prewrite=0: skip pre-RESUME DSP_VIRT1_MBOX_8 write (amp_enable=%d)\n",
+						cs35l41->amp_enable);
+			}
 		}
 
 		/*
@@ -811,6 +821,36 @@ static int cs35l41_dsp_resume_ack_put(struct snd_kcontrol *kcontrol,
 	cs35l41->dsp_resume_ack_ms = v;
 	dev_info(cs35l41->dev,
 		"DSP debug resume_ack_ms=%ld (applies next DSP power-up)\n", v);
+	return 0;
+}
+
+static int cs35l41_dsp_w1_prewrite_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.w1_prewrite ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_w1_prewrite_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.w1_prewrite = v;
+	dev_info(cs35l41->dev,
+		"DSP debug w1_prewrite=%ld (applies next DSP power-up)\n", v);
 	return 0;
 }
 
@@ -2050,6 +2090,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Resume Ack Ms", SND_SOC_NOPM, 0, 20, 0,
 				cs35l41_dsp_resume_ack_get,
 				cs35l41_dsp_resume_ack_put),
+			SOC_SINGLE_EXT("DSP Debug W1 Prewrite", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_w1_prewrite_get,
+				cs35l41_dsp_w1_prewrite_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
