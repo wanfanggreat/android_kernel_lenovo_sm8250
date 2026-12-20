@@ -13,6 +13,7 @@
 #include <linux/ctype.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
+#include <linux/kconfig.h>
 #include <linux/init.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
@@ -4533,6 +4534,28 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 			goto err;
 
 		wm_adsp_diag_cspl(dsp, "N5_core_en_pre");
+		/* R4.8: when virt2_read is on, log the actual
+		 * PLL_CLK_CTRL hardware state (cache bypass -- the
+		 * register is non-volatile) immediately before the
+		 * HALO_CORE_EN write of this power-up, so
+		 * preload/cold-start experiments can see bit16 as
+		 * the firmware core starts, not just the software
+		 * pll_force variable.  Zero extra bus reads when
+		 * virt2_read is off. */
+		if (dsp->virt2_read) {
+			unsigned int pll_ctrl = 0;
+			int pll_ret;
+
+			regcache_cache_bypass(dsp->regmap, true);
+			pll_ret = regmap_read(dsp->regmap,
+					      CS35L41_PLL_CLK_CTRL, &pll_ctrl);
+			regcache_cache_bypass(dsp->regmap, false);
+			adsp_info(dsp,
+				"CSPLDIAG node=N5_pll_pre pll_clk_ctrl=0x%x bit16=%d(%d)\n",
+				pll_ctrl,
+				(pll_ctrl & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0,
+				pll_ret);
+		}
 		ret = regmap_update_bits(dsp->regmap,
 					 dsp->base + HALO_CCM_CORE_CONTROL,
 					 HALO_CORE_EN, HALO_CORE_EN);
@@ -5112,12 +5135,15 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	/* R4.7: dc_fix defaults off (R4.6 DC branch kept); HAL may set
 	 * this via the DSP Debug Dc Fix control. */
 	dsp->dc_fix = false;
-	/* R4.7: pll_force defaults on (R4.6 set_sysclk bit16 write
-	 * kept); HAL may clear this via the DSP Debug Pll Force
-	 * control.  The probe-time set_pdata bit16 write is removed
-	 * unconditionally (stock never writes bit16 at probe), so
-	 * pll_force=1 takes effect at the first set_sysclk. */
-	dsp->pll_force = true;
+	/* R4.7/R4.8: pll_force initial value comes from the build
+	 * config CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT (default
+	 * y = R4.6 behaviour), so pre-push set_sysclk and the
+	 * get-visible value match the build variant; HAL/tooling
+	 * may still push DSP Debug Pll Force afterwards, which
+	 * then governs set_sysclk writes.  The probe/set_pdata
+	 * bit16 write is build-gated in cs35l41_set_pdata(). */
+	dsp->pll_force =
+		IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT);
 	/* R4.7: virt2_read defaults off (zero behaviour change);
 	 * HAL may set this via the DSP Debug Virt2 Read control. */
 	dsp->virt2_read = false;

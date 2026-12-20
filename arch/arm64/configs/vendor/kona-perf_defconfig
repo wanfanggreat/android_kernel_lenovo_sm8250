@@ -452,6 +452,14 @@ CONFIG_SND_DYNAMIC_MINORS=y
 CONFIG_SND_USB_AUDIO=y
 CONFIG_SND_USB_AUDIO_QMI=y
 CONFIG_SND_SOC=y
+# R4.8 CS35L41 PLL_FORCE_EN build variant.  NOTE: techpack/audio
+# has no Kconfig in this tree, so this defconfig line alone is
+# inert during the LOS24 DLKM build; the effective switch is
+# techpack/audio/config/konaauto.conf + konaautoconf.h.  Kept
+# here so the intended variant is visible with the other kernel
+# config inputs (and becomes effective if a Kconfig symbol is
+# ever added).
+CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT=y
 CONFIG_HIDRAW=y
 CONFIG_UHID=y
 CONFIG_HID_APPLE=y

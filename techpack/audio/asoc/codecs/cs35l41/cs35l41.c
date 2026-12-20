@@ -16,6 +16,7 @@
 #include <linux/moduleparam.h>
 #include <linux/version.h>
 #include <linux/kernel.h>
+#include <linux/kconfig.h>
 #include <linux/limits.h>
 #include <linux/init.h>
 #include <linux/delay.h>
@@ -1065,6 +1066,21 @@ static int cs35l41_dsp_pll_force_put(struct snd_kcontrol *kcontrol,
 	cs35l41->dsp.pll_force = v;
 	dev_info(cs35l41->dev,
 		"DSP debug pll_force=%ld (applies next set_sysclk/hw_params)\n", v);
+	return 0;
+}
+
+/* R4.8: read-only build-variant export.  Returns the
+ * compile-time CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT value
+ * (independent of the writable DSP Debug Pll Force kcontrol;
+ * this entry's put is the read-only cs35l41_status_put,
+ * -EPERM), so experiment tooling can report which
+ * PLL_FORCE_EN variant a build is without inferring it from
+ * register state. */
+static int cs35l41_dsp_pll_force_build_get(struct snd_kcontrol *kcontrol,
+					   struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] =
+		IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT) ? 1 : 0;
 	return 0;
 }
 
@@ -2611,6 +2627,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Pll Force", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_pll_force_get,
 				cs35l41_dsp_pll_force_put),
+			SOC_SINGLE_EXT("DSP Debug Pll Force Build", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_pll_force_build_get,
+				cs35l41_status_put),
 			SOC_SINGLE_EXT("DSP Debug Virt2 Read", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_virt2_read_get,
 				cs35l41_dsp_virt2_read_put),
@@ -3698,13 +3717,18 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 	regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 			   CS35L41_PLL_CLK_EN_MASK,
 			   1 << CS35L41_PLL_CLK_EN_SHIFT);
-	/* R4.7 pll_force: PLL_FORCE_EN (bit16) is included in the
-	 * set_sysclk PLL_CLK_CTRL programming only when the switch
-	 * is on (default, R4.6 hw_params behaviour); with
-	 * pll_force=0 set_sysclk never writes bit16.  The writes
-	 * above are the existing update_bits sequence (not a
-	 * full-register write), so every other bit is preserved
-	 * exactly as before. */
+	/* R4.7/R4.8 pll_force: PLL_FORCE_EN (bit16) is included in
+	 * the set_sysclk PLL_CLK_CTRL programming only when the
+	 * kcontrol value is on.  The kcontrol initial value comes
+	 * from the build config in wm_halo_init() (R4.8), so
+	 * pre-push set_sysclk follows the build variant; after an
+	 * explicit push the kcontrol governs these writes (a push
+	 * differing from the build default therefore only affects
+	 * post-push set_sysclk writes -- the probe/set_pdata
+	 * write stays build-gated).  With the value 0 set_sysclk
+	 * never writes bit16.  The writes above are the existing
+	 * update_bits sequence (not a full-register write), so
+	 * every other bit is preserved exactly as before. */
 	if (cs35l41->dsp.pll_force)
 		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 				   CS35L41_PLL_FORCE_EN_MASK,
@@ -4035,13 +4059,52 @@ static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 				CS35L41_CH_WKFET_THLD_MASK,
 				classh->classh_wk_fet_thld
 					<< CS35L41_CH_WKFET_THLD_SHIFT);
-		/* R4.7 deviation (documented): the probe-time
-		 * PLL_FORCE_EN (bit16) write that stood here is
-		 * removed in both pll_force groups (stock never
-		 * writes bit16).  pll_force=1 therefore takes
-		 * effect only at the first component_set_sysclk
-		 * (hw_params), so a preload-path RESUME before any
-		 * hw_params sees bit16=0 in all groups. */
+		/* R4.7/R4.8: no PLL_FORCE_EN write in this classh
+		 * block.  The R4.8 build-default probe write lives
+		 * after the block below (see there). */
+	}
+
+	/* R4.8 PLL_FORCE_EN build default: when
+	 * CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT=y (the LOS24
+	 * konaauto.conf/konaautoconf.h build switch, default y),
+	 * write bit16 here so it is set from probe/set_pdata
+	 * onward -- including before a preload-path RESUME that
+	 * runs before any hw_params/set_sysclk -- reproducing
+	 * the R4.6 timing.  With the config unset (stock-aligned
+	 * pll0 build) bit16 is never written here.  This write is
+	 * intentionally OUTSIDE the classh block above: TB-J716F
+	 * DT has no cirrus,classh-internal-algo node, so
+	 * classh_algo_enable is false and an in-block write (the
+	 * R4.6 site) never executes on this device.  The kcontrol
+	 * (DSP Debug Pll Force) still governs
+	 * component_set_sysclk writes after it is pushed; its
+	 * initial value is also taken from this build config in
+	 * wm_halo_init(), so pre-push behaviour equals the build
+	 * value everywhere.  No path here ever clears bit16. */
+	if (IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT))
+		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+				   CS35L41_PLL_FORCE_EN_MASK,
+				   1 << CS35L41_PLL_FORCE_EN_SHIFT);
+
+	/* R4.8: hardware readback (cache bypass: PLL_CLK_CTRL is
+	 * non-volatile, so a plain regmap_read would return the
+	 * cache, not the chip).  Logged on every set_pdata call
+	 * (probe + restore) so the build value is visible next to
+	 * the actual bit16 state in dmesg. */
+	{
+		unsigned int pll_ctrl = 0;
+		int pll_ret;
+
+		regcache_cache_bypass(cs35l41->regmap, true);
+		pll_ret = regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+				      &pll_ctrl);
+		regcache_cache_bypass(cs35l41->regmap, false);
+		dev_info(cs35l41->dev,
+			 "cs35l41 PLL_FORCE_EN build_default=%d pll_force(sw)=%d PLL_CLK_CTRL=0x%x(%d) bit16=%d\n",
+			 IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT) ? 1 : 0,
+			 cs35l41->dsp.pll_force ? 1 : 0,
+			 pll_ctrl, pll_ret,
+			 (pll_ctrl & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0);
 	}
 
 	return 0;

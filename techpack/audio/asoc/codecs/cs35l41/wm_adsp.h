@@ -169,12 +169,18 @@ struct wm_adsp {
 	 * IRQ1_MASK2 write, no bit21 clear, no "DC current detected"
 	 * log; stock has no DC branch); 0 (default) = R4.6 behaviour. */
 	bool dc_fix;
-	/* R4.7 alignment switch: 1 = include PLL_FORCE_EN (bit16) in
-	 * the component_set_sysclk PLL_CLK_CTRL writes (default, the
-	 * R4.6 hw_params behaviour); 0 = set_sysclk never writes
-	 * bit16.  No probe/set_pdata path writes bit16 in either
-	 * case (stock never writes it), so bit16 stays 0 until the
-	 * first set_sysclk. */
+	/* R4.7 alignment switch, R4.8 build-default semantics:
+	 * 1 = include PLL_FORCE_EN (bit16) in the
+	 * component_set_sysclk PLL_CLK_CTRL writes; 0 = set_sysclk
+	 * never writes bit16.  Initial value is taken from the
+	 * build config CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT
+	 * (default y) in wm_halo_init(), and the probe/set_pdata
+	 * write is gated by that same build config -- so with a
+	 * default-y build bit16 is set from probe onward (R4.6
+	 * timing, incl. before a preload RESUME), while a
+	 * default-n build never writes bit16 at probe.  The
+	 * read-only "DSP Debug Pll Force Build" kcontrol exports
+	 * the build value. */
 	bool pll_force;
 	/* R4.7 diagnostics switch: 1 = enable the VIRT2 payload /
 	 * late-ACK observation reads in cs35l41_set_csplmboxcmd and
