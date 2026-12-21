@@ -5929,9 +5929,13 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	/* R4.5 H1: default keeps the R4.4 rate-prewrite behaviour;
 	 * HAL may clear this via the DSP Debug Rate Prewrite control. */
 	dsp->rate_prewrite = true;
-	/* R4.6: default keeps the R4.5 pre-RESUME MBOX_8 write; HAL may
-	 * clear this via the DSP Debug W1 Prewrite control. */
-	dsp->w1_prewrite = true;
+	/* R4.11-P5: default off, matching stock cs35l41_dsp_load_ev
+	 * (audio_cirrus_cs35l41.ko 0x103b98), which has no pre-RESUME
+	 * DSP_VIRT1_MBOX_8 (AMP Enable) write; stock writes the cached
+	 * amp_enable only in Main AMP POST_PMU, after RESUME.  The
+	 * DSP Debug W1 Prewrite control can re-enable the R4.5
+	 * experiment. */
+	dsp->w1_prewrite = false;
 	/* R4.6: default keeps the R4.5 wait-timeout behaviour (send
 	 * nothing); HAL may set this via the DSP Debug None Handshake
 	 * control. */
