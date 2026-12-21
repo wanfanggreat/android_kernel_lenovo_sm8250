@@ -40,8 +40,9 @@
 #define CONFIG_SND_SOC_WCD938X_SLAVE 1
 #define CONFIG_SND_SOC_KONA 1
 #define CONFIG_SND_SOC_CS35L41 1
-/* R4.8: keep in sync with konaauto.conf (see there). */
-#define CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT 1
+/* R4.11: keep in sync with konaauto.conf (see there).
+ * Default OFF: 0 = IS_ENABLED() false, stock-aligned. */
+#define CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT 0
 #define CONFIG_SND_EVENT 1
 #define CONFIG_VOICE_MHI 1
 #define CONFIG_DIGITAL_CDC_RSC_MGR 1
