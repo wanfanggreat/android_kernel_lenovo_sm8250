@@ -702,19 +702,12 @@ static int smb5_parse_dt_currents(struct smb5 *chip, struct device_node *node)
 
 	chg->boost_en_gpio = of_get_named_gpio(node, "qcom,boost_en", 0);
 	if (chg->boost_en_gpio >= 0) {
-		rc = gpio_request(chg->boost_en_gpio, "boost_en");
+		rc = devm_gpio_request_one(chg->dev, chg->boost_en_gpio,
+					   GPIOF_OUT_INIT_LOW, "boost_en");
 		if (rc < 0) {
 			dev_warn(chg->dev,
 				 "boost_en gpio request failed rc=%d\n", rc);
 			chg->boost_en_gpio = -EINVAL;
-		} else {
-			rc = gpio_direction_output(chg->boost_en_gpio, 0);
-			if (rc < 0) {
-				dev_warn(chg->dev,
-					 "boost_en gpio direction failed rc=%d\n", rc);
-				gpio_free(chg->boost_en_gpio);
-				chg->boost_en_gpio = -EINVAL;
-			}
 		}
 	}
 
