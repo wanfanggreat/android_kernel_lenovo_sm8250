@@ -12,6 +12,7 @@
 #include <linux/debugfs.h>
 #include <linux/uaccess.h>
 #include <linux/regmap.h>
+#include <linux/regulator/consumer.h>
 #include <linux/ctype.h>
 
 /* priority: INT_MAX >= x >= 0 */
@@ -132,6 +133,7 @@ struct ssusb_redriver {
 	struct device		*dev;
 	struct regmap		*regmap;
 	struct i2c_client	*client;
+	struct regulator	*vdd;
 
 	struct work_struct	config_work;
 	struct workqueue_struct *redriver_wq;
@@ -826,11 +828,25 @@ static int redriver_i2c_probe(struct i2c_client *client,
 
 	redriver->dev = &client->dev;
 
+	redriver->vdd = devm_regulator_get_optional(&client->dev, "vdd");
+	if (IS_ERR(redriver->vdd)) {
+		ret = PTR_ERR(redriver->vdd);
+		if (ret == -EPROBE_DEFER)
+			goto destroy_wq;
+		redriver->vdd = NULL; /* no vdd-supply in DT: old behaviour */
+	} else {
+		ret = regulator_enable(redriver->vdd);
+		if (ret)
+			goto destroy_wq;
+	}
+
 	redriver->regmap = devm_regmap_init_i2c(client, &redriver_regmap);
 	if (IS_ERR(redriver->regmap)) {
 		ret = PTR_ERR(redriver->regmap);
 		dev_err(&client->dev,
 			"Failed to allocate register map: %d\n", ret);
+		if (redriver->vdd)
+			regulator_disable(redriver->vdd);
 		goto destroy_wq;
 	}
 
@@ -839,8 +855,13 @@ static int redriver_i2c_probe(struct i2c_client *client,
 
 	/* Set default parameters for A/B/C/D channels. */
 	ret = ssusb_redriver_default_config(redriver);
-	if (ret < 0)
+	if (ret < 0) {
+		if (redriver->vdd)
+			regulator_disable(redriver->vdd);
+		if (ret == -EIO || ret == -ENXIO)
+			ret = -EPROBE_DEFER;
 		goto destroy_wq;
+	}
 
 	/* Set id_state as float by default*/
 	redriver->host_active = false;
@@ -876,6 +897,8 @@ static int redriver_i2c_probe(struct i2c_client *client,
 	return 0;
 
 put_psy:
+	if (redriver->vdd)
+		regulator_disable(redriver->vdd);
 	if (redriver->usb_psy)
 		power_supply_put(redriver->usb_psy);
 
@@ -888,6 +911,9 @@ destroy_wq:
 static int redriver_i2c_remove(struct i2c_client *client)
 {
 	struct ssusb_redriver *redriver = i2c_get_clientdata(client);
+
+	if (redriver->vdd)
+		regulator_disable(redriver->vdd);
 
 	debugfs_remove(redriver->debug_root);
 	atomic_notifier_chain_unregister(&panic_notifier_list,
