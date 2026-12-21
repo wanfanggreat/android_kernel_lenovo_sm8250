@@ -5077,9 +5077,10 @@ static int cs35l41_restore(struct cs35l41_private *cs35l41)
 
 	cs35l41_irq_gpio_config(cs35l41);
 
-	/* Stock restore writes the INT1 mask with the VPBR flag
-	 * masked (0x7ffcee3f); CS35L41_INT1_MASK_DEFAULT differs
-	 * only in that VPBR bit.  Keep the stock restore value.
+	/* Stock probe and restore both write IRQ1_MASK1 =
+	 * 0x7ffcee3f (VPBR flag bit12 unmasked); the probe
+	 * default macro is now aligned to the same stock
+	 * value (R4.11-P5).
 	 */
 	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0x7FFCEE3F);
 
