@@ -100,6 +100,25 @@ struct wm_adsp_fw_defs {
  * with the 4 synchronous event anchors this bounds a cycle at
  * ~15 samples. */
 #define WM_ADSP_STATE_POLL_NRESUME_OFFSETS 11
+/* R4.11-P4 runtime extension: after the unchanged early window,
+ * the same worker keeps sampling into a per-amp ring while the
+ * DSP/stream is active.  Runtime-1 covers 300ms..3s at 50ms
+ * cadence, runtime-2 covers 3s..30s at 500ms cadence (last
+ * nominal sample at 29500ms).  The per-amp stagger slot derived
+ * from the I2C address spreads the four amps' bursts inside
+ * each cadence window. */
+#define WM_ADSP_STATE_POLL_RUNTIME_RING_SIZE 64
+#define WM_ADSP_STATE_POLL_RUNTIME_PHASE1_START_MS 300
+#define WM_ADSP_STATE_POLL_RUNTIME_PHASE1_END_MS 3000
+#define WM_ADSP_STATE_POLL_RUNTIME_PHASE1_STEP_MS 50
+#define WM_ADSP_STATE_POLL_RUNTIME_PHASE1_STAGGER_MS 12
+#define WM_ADSP_STATE_POLL_RUNTIME_PHASE2_START_MS 3000
+#define WM_ADSP_STATE_POLL_RUNTIME_PHASE2_END_MS 30000
+#define WM_ADSP_STATE_POLL_RUNTIME_PHASE2_STEP_MS 500
+#define WM_ADSP_STATE_POLL_RUNTIME_PHASE2_STAGGER_MS 125
+/* R4.11-P4 first-ERROR snapshot window (ring entries). */
+#define WM_ADSP_STATE_POLL_SNAPSHOT_PRE_SAMPLES 12
+#define WM_ADSP_STATE_POLL_SNAPSHOT_POST_SAMPLES 5
 
 struct wm_adsp_state_poll_sample {
 	ktime_t ts;		/* actual sample-start time */
@@ -138,6 +157,25 @@ struct wm_adsp_state_poll_sample {
 	unsigned int dsp_mbox1;
 	int virt2_mbox1_ret;
 	int dsp_mbox1_ret;
+	/* R4.11-P4 runtime-ring fields (runtime samples only; the
+	 * early window never reads these and they stay zero /
+	 * -ENODATA there).  seq is the monotonic per-cycle runtime
+	 * ring sequence (ring_pos = seq % RING_SIZE). */
+	unsigned long long seq;
+	int cal_set_status;
+	int cal_set_status_ret;
+	int cspl_temperature;
+	int cspl_temperature_ret;
+	/* BDLOG_VMON_LOW_FLAG coeff (the vmon_low source already
+	 * used by cs35l41_diag_vpbr in cs35l41.c). */
+	int vmon_low;
+	int vmon_low_ret;
+	unsigned int vpbr_status;
+	int vpbr_status_ret;
+	unsigned int irq1_status1;
+	int irq1_status1_ret;
+	unsigned int dsp_wdt_status;
+	int dsp_wdt_ret;
 };
 
 struct wm_adsp {
@@ -269,6 +307,24 @@ struct wm_adsp {
 	ktime_t state_poll_ack_end_ts;
 	struct wm_adsp_state_poll_sample
 		state_poll_samples[WM_ADSP_STATE_POLL_MAX_SAMPLES];
+	/* R4.11-P4 runtime extension state (same worker/lifecycle
+	 * as the early window; reset by begin/start, flushed by
+	 * cancel exactly like the early summary). */
+	bool state_poll_runtime_started;
+	bool state_poll_runtime_done;
+	bool state_poll_snapshot_done;
+	bool state_poll_error_pending;
+	unsigned int state_poll_runtime_phase;	/* 1 or 2, 0 = none */
+	int state_poll_runtime_next_ms;	/* next nominal offset */
+	unsigned int state_poll_runtime_stagger_slot;	/* 0..3 */
+	unsigned long long state_poll_runtime_total;	/* taken */
+	unsigned long long state_poll_runtime_skipped;	/* missed */
+	unsigned long long state_poll_error_seq;
+	unsigned int state_poll_error_post_count;
+	int state_poll_prev_state;
+	bool state_poll_prev_state_valid;
+	struct wm_adsp_state_poll_sample
+		state_poll_runtime[WM_ADSP_STATE_POLL_RUNTIME_RING_SIZE];
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;
