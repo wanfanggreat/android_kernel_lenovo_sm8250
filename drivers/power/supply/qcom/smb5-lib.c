@@ -14,6 +14,7 @@
 #include <linux/pmic-voter.h>
 #include <linux/of_batterydata.h>
 #include <linux/ktime.h>
+#include <linux/gpio.h>
 #include "smb5-lib.h"
 #include "smb5-reg.h"
 #include "schgm-flash.h"
@@ -1922,8 +1923,13 @@ int smblib_vbus_regulator_enable(struct regulator_dev *rdev)
 
 	smblib_dbg(chg, PR_OTG, "enabling OTG\n");
 
+	if (chg->boost_en_gpio >= 0)
+		gpio_set_value(chg->boost_en_gpio, 1);
+
 	rc = smblib_masked_write(chg, DCDC_CMD_OTG_REG, OTG_EN_BIT, OTG_EN_BIT);
 	if (rc < 0) {
+		if (chg->boost_en_gpio >= 0)
+			gpio_set_value(chg->boost_en_gpio, 0);
 		smblib_err(chg, "Couldn't enable OTG rc=%d\n", rc);
 		return rc;
 	}
@@ -1943,6 +1949,9 @@ int smblib_vbus_regulator_disable(struct regulator_dev *rdev)
 		smblib_err(chg, "Couldn't disable OTG regulator rc=%d\n", rc);
 		return rc;
 	}
+
+	if (chg->boost_en_gpio >= 0)
+		gpio_set_value(chg->boost_en_gpio, 0);
 
 	return 0;
 }

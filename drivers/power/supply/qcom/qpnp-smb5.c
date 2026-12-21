@@ -11,6 +11,8 @@
 #include <linux/regmap.h>
 #include <linux/power_supply.h>
 #include <linux/of.h>
+#include <linux/gpio.h>
+#include <linux/of_gpio.h>
 #include <linux/of_irq.h>
 #include <linux/log2.h>
 #include <linux/qpnp/qpnp-revid.h>
@@ -697,6 +699,24 @@ static int smb5_parse_dt_currents(struct smb5 *chip, struct device_node *node)
 		chg->otg_cl_ua =
 			(chip->chg.chg_param.smb_version == PMI632_SUBTYPE) ?
 							MICRO_1PA : MICRO_3PA;
+
+	chg->boost_en_gpio = of_get_named_gpio(node, "qcom,boost_en", 0);
+	if (chg->boost_en_gpio >= 0) {
+		rc = gpio_request(chg->boost_en_gpio, "boost_en");
+		if (rc < 0) {
+			dev_warn(chg->dev,
+				 "boost_en gpio request failed rc=%d\n", rc);
+			chg->boost_en_gpio = -EINVAL;
+		} else {
+			rc = gpio_direction_output(chg->boost_en_gpio, 0);
+			if (rc < 0) {
+				dev_warn(chg->dev,
+					 "boost_en gpio direction failed rc=%d\n", rc);
+				gpio_free(chg->boost_en_gpio);
+				chg->boost_en_gpio = -EINVAL;
+			}
+		}
+	}
 
 	rc = of_property_read_u32(node, "qcom,chg-term-src",
 			&chip->dt.term_current_src);
