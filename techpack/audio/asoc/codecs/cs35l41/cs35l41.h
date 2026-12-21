@@ -761,6 +761,12 @@ extern const struct cs35l41_otp_map_element_t
 
 #define CS35L41_DSP_VIRT1_MBOX_SHIFT 20
 #define CS35L41_DSP_VIRT2_MBOX_SHIFT 21
+/* Mailbox register aliases (addresses verified against the
+ * register defines above): CSPL_MBOX_STS is DSP_MBOX_2 (0x13004),
+ * CSPL_MBOX_CMD_DRV is DSP_VIRT1_MBOX_1 (0x13020) and
+ * CSPL_MBOX_CMD_FW is DSP_VIRT2_MBOX_1 (0x13040).  DSP_MBOX_1
+ * (0x13000) is a distinct register and must never be labelled
+ * as the CSPL mailbox status. */
 #define CS35L41_CSPL_MBOX_STS CS35L41_DSP_MBOX_2
 /* Firmware update following reg */
 #define CS35L41_CSPL_MBOX_CMD_FW CS35L41_DSP_VIRT2_MBOX_1

@@ -79,18 +79,36 @@ struct wm_adsp_fw_defs {
 	bool voice_trigger;
 };
 
-/* R4.6 state_poll diagnostics: ~5ms samples for 250ms after a
- * start mailbox command, cached here and summarised once at the
- * end of the window (or on cancel).  All reads are read-only;
- * the IRQ1_STATUS2 ACK sticky is never cleared by the poller. */
+/* R4.6 state_poll diagnostics, R4.10-P1 early anchoring: event
+ * samples (pre/post CORE_EN, pre/post RESUME) are captured
+ * synchronously in the load path and RESUME-offset samples are
+ * taken by the delayed worker anchored to the actual RESUME
+ * command timestamp (not to load_ev entry, so an inserted
+ * HALO ready-wait between CORE_EN and RESUME shifts the offsets
+ * with the RESUME itself).  All samples are cached and summarised
+ * once at the end of the window (or on cancel).  All reads are
+ * read-only; the IRQ1_STATUS2 ACK sticky is never cleared and no
+ * mailbox ACK is consumed by the poller.
+ * Per-sample registers: HALO_STATE, HALO_HEARTBEAT (virt2_read),
+ * CSPL_STATE, CSPL_ERRORNO, CSPL_MBOX_STS (=DSP_MBOX_2, 0x13004),
+ * IRQ1_STATUS2, PWR_CTRL1 GLOBAL_EN bit, PLL_CLK_CTRL and
+ * CLOCK_DETECT_1, each with its own return code. */
 #define WM_ADSP_STATE_POLL_MAX_SAMPLES 64
 #define WM_ADSP_STATE_POLL_INTERVAL_MS 5
 #define WM_ADSP_STATE_POLL_WINDOW_MS 250
+/* RESUME-relative worker offsets (ms); see wm_adsp.c.  Together
+ * with the 4 synchronous event anchors this bounds a cycle at
+ * ~15 samples. */
+#define WM_ADSP_STATE_POLL_NRESUME_OFFSETS 11
 
 struct wm_adsp_state_poll_sample {
-	ktime_t ts;
+	ktime_t ts;		/* actual sample-start time */
+	ktime_t sched_ts;	/* scheduled time (offset samples) */
+	int sched_offset_ms;	/* -1 = event anchor, >=0 = resume+Ns */
+	char anchor[24];
 	int state;
 	int errorno;
+	/* CSPL_MBOX_STS register value (DSP_MBOX_2, 0x13004). */
 	unsigned int sts;
 	unsigned int irq1_status2;
 	unsigned int global_en;
@@ -106,6 +124,20 @@ struct wm_adsp_state_poll_sample {
 	int halo_state;
 	int halo_heartbeat_ret;
 	int halo_state_ret;
+	/* R4.10-P1 per-sample PLL_CLK_CTRL / CLOCK_DETECT_1. */
+	unsigned int pll_clk_ctrl;
+	int pll_ret;
+	unsigned int clock_detect1;
+	int clock_detect1_ret;
+	/* R4.10-P1 async late-ACK observation: filled only on the
+	 * first sample of a cycle that sees IRQ1_STATUS2 bit21 with
+	 * virt2_read on (-ENODATA on every other sample).  Pure
+	 * reads of DSP_VIRT2_MBOX_1 (0x13040) and DSP_MBOX_1
+	 * (0x13000); never writes/clears any STATUS register. */
+	unsigned int virt2_mbox1;
+	unsigned int dsp_mbox1;
+	int virt2_mbox1_ret;
+	int dsp_mbox1_ret;
 };
 
 struct wm_adsp {
@@ -184,9 +216,9 @@ struct wm_adsp {
 	 * the build value. */
 	bool pll_force;
 	/* R4.7 diagnostics switch, R4.9 default ON: 1 = enable the
-	 * VIRT2 payload / late-ACK observation reads in
-	 * cs35l41_set_csplmboxcmd and the extra HALO liveness reads
-	 * in the state poll; 0 = no extra reads. */
+	 * VIRT2 payload read at ACK in cs35l41_set_csplmboxcmd, the
+	 * async first-bit21 VIRT2 observation and the extra HALO
+	 * liveness reads in the state poll; 0 = no extra reads. */
 	bool virt2_read;
 	/* R4.7 safety gate, R4.8 completeness + final hardening:
 	 * 1 (default, gate CLOSED) = hold both hardware mute fields
@@ -210,6 +242,11 @@ struct wm_adsp {
 	bool state_poll_work_init;
 	bool state_poll_active;
 	bool state_poll_summary_done;
+	/* R4.10-P1: buffer begun for a cycle (synchronous event
+	 * anchors may be appended) before the worker is scheduled
+	 * by wm_adsp_state_poll_start(). */
+	bool state_poll_early;
+	unsigned int state_poll_next_offset;
 	struct delayed_work state_poll_work;
 	unsigned int state_poll_nsamples;
 	unsigned int state_poll_cycle;
@@ -373,6 +410,8 @@ int wm_adsp_write_ctl(struct wm_adsp *dsp, const char *name, const void *buf,
 		      size_t len);
 int wm_adsp_read_ctl(struct wm_adsp *dsp, const char *name, void *buf,
 		     size_t len);
+void wm_adsp_state_poll_begin(struct wm_adsp *dsp, unsigned int cycle);
+void wm_adsp_state_poll_capture(struct wm_adsp *dsp, const char *anchor);
 void wm_adsp_state_poll_start(struct wm_adsp *dsp, unsigned int cycle,
 			      int extclk_freq);
 void wm_adsp_state_poll_cancel(struct wm_adsp *dsp);

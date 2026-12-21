@@ -2684,21 +2684,34 @@ static void wm_adsp_diag_cspl(struct wm_adsp *dsp, const char *node)
 EXPORT_SYMBOL_GPL(wm_adsp_read_ctl);
 
 /*
- * R4.6 state_poll diagnostics.  When dsp->state_poll is set,
- * cs35l41_dsp_load_ev schedules this per-amp delayed work right
- * after the start mailbox command returns (success or failure).
- * The work samples CSPL_STATE, CSPL_ERRORNO, CSPL_MBOX_STS,
- * IRQ1_STATUS2 (ACK sticky bit21, read-only -- never cleared
- * here, and the mailbox helper has already finished by then)
- * and PWR_CTRL1 GLOBAL_EN every ~5ms for 250ms into a fixed
- * cache, then prints one consolidated summary.  That is 5 bus
- * reads per sample (plus 2 one-off reads at summary time) and
- * nothing when the switch is off.  R4.7 virt2_read adds 2 coeff
- * reads per sample (HALO_HEARTBEAT/HALO_STATE) and 3 one-off
- * window-end reads (DSP1_WDT_STATUS, DSP1_TIMESTAMP_COUNT,
- * CLOCK_DETECT_1), appended to the summary line.  CORE_EN / RESUME cmd / ACK
- * poll timestamps are recorded by wm_halo_event() and the
- * mailbox helper when the switch is on.
+ * R4.6 state_poll diagnostics, R4.10-P1 early anchoring.  When
+ * dsp->state_poll is set, cs35l41_dsp_load_ev begins a cycle at
+ * POST_PMU entry: wm_halo_event() captures pre/post CORE_EN
+ * samples synchronously (pwr_lock held, as the existing N5/N6
+ * diag reads), dsp_load_ev captures pre-RESUME and
+ * post-RESUME-return samples, and only then is the delayed
+ * worker scheduled for RESUME-relative offsets (+5..+150ms,
+ * anchored to the actual RESUME command timestamp recorded by
+ * the mailbox helper, so a HALO ready-wait inserted between
+ * CORE_EN and RESUME shifts the offsets with the RESUME).
+ * This fixes the R4.9 artefact where the worker was started
+ * only after cs35l41_set_csplmboxcmd() returned -- i.e. after
+ * its synchronous ~100-poll late-ACK wait had already consumed
+ * ~95ms, putting the first CSPLPOLL sample at +101ms.
+ * Each sample reads CSPL_STATE, CSPL_ERRORNO, CSPL_MBOX_STS
+ * (DSP_MBOX_2, 0x13004), IRQ1_STATUS2 (ACK sticky bit21,
+ * read-only -- never cleared here), PWR_CTRL1 GLOBAL_EN,
+ * PLL_CLK_CTRL and CLOCK_DETECT_1 into a fixed cache; R4.7
+ * virt2_read adds HALO_HEARTBEAT/HALO_STATE per sample and, on
+ * the first bit21 sample of a cycle, DSP_VIRT2_MBOX_1 (0x13040)
+ * + DSP_MBOX_1 (0x13000) reads (the async late-ACK observation
+ * replacing the removed synchronous wait).  That is 9 bus reads
+ * per sample (7 + 2 one-off) x ~15 samples and nothing when the
+ * switch is off.  The summary is printed once at window end
+ * (or on cancel), including one CSPLPOLL sample line per
+ * cached sample with scheduled-vs-actual times and per-read
+ * return codes.  CORE_EN / RESUME cmd / ACK poll timestamps are
+ * recorded by wm_halo_event() and the mailbox helper.
  */
 static bool wm_adsp_state_poll_ts_unset(ktime_t ts)
 {
@@ -2712,6 +2725,13 @@ static long long wm_adsp_state_poll_rel_ms(ktime_t ts, ktime_t base)
 		return -1;
 	return (long long)ktime_to_ms(ktime_sub(ts, base));
 }
+
+/* R4.10-P1: RESUME-relative worker offsets (ms).  Count must
+ * match WM_ADSP_STATE_POLL_NRESUME_OFFSETS. */
+static const int wm_adsp_state_poll_resume_offsets_ms[
+	WM_ADSP_STATE_POLL_NRESUME_OFFSETS] = {
+	5, 10, 15, 20, 30, 50, 75, 90, 100, 120, 150,
+};
 
 static void wm_adsp_state_poll_print_summary(struct wm_adsp *dsp,
 					     const char *reason)
@@ -2749,8 +2769,10 @@ static void wm_adsp_state_poll_print_summary(struct wm_adsp *dsp,
 	for (i = 0; i < dsp->state_poll_nsamples; i++) {
 		s = &dsp->state_poll_samples[i];
 		if (s->state_ret || s->errorno_ret || s->sts_ret ||
-		    s->irq_ret || s->pwr_ret || s->halo_heartbeat_ret ||
-		    s->halo_state_ret)
+		    s->irq_ret || s->pwr_ret || s->pll_ret ||
+		    s->clock_detect1_ret ||
+		    (dsp->virt2_read &&
+		     (s->halo_heartbeat_ret || s->halo_state_ret)))
 			err_samples++;
 		if (first_ack_ms < 0 && s->irq_ret == 0 &&
 		    (s->irq1_status2 & (1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT)))
@@ -2812,7 +2834,7 @@ static void wm_adsp_state_poll_print_summary(struct wm_adsp *dsp,
 		  wm_adsp_state_poll_rel_ms(first->ts, base),
 		  wm_adsp_state_poll_rel_ms(last->ts, base));
 	adsp_info(dsp,
-		  "CSPLPOLL first_change_ms rel_resume_cmd: sts=%lld state=%lld errorno=%lld ack_sticky=%lld final_sts=0x%x final_state=0x%x final_errorno=0x%x final_irq1_status2=0x%x final_global_en=%u last_ret=%d/%d/%d/%d/%d global_en_read=%u(%d) pll_force=%u(%d) virt2=%d virt2_halo_hb_first=0x%x virt2_halo_hb_final=0x%x(%d) virt2_halo_state_final=0x%x(%d) virt2_wdt_status=0x%x(%d) virt2_timestamp_count=0x%x(%d) virt2_clock_detect1=0x%x(%d) virt2_pll_clk_ctrl=0x%x(%d)\n",
+		  "CSPLPOLL first_change_ms rel_resume_cmd: dsp_mbox_2_cspl_mbox_sts_0x13004=%lld state=%lld errorno=%lld ack_sticky=%lld final_dsp_mbox_2_cspl_mbox_sts_0x13004=0x%x final_state=0x%x final_errorno=0x%x final_irq1_status2=0x%x final_global_en=%u last_ret_state/errorno/dsp_mbox_2_sts/irq1_status2/pwr=%d/%d/%d/%d/%d global_en_read=%u(%d) pll_force=%u(%d) virt2=%d virt2_halo_hb_first=0x%x virt2_halo_hb_final=0x%x(%d) virt2_halo_state_final=0x%x(%d) virt2_wdt_status=0x%x(%d) virt2_timestamp_count=0x%x(%d) virt2_clock_detect1=0x%x(%d) virt2_pll_clk_ctrl=0x%x(%d)\n",
 		  first_sts_ms, first_state_ms, first_errorno_ms, first_ack_ms,
 		  last->sts, last->state, last->errorno, last->irq1_status2,
 		  last->global_en, last->state_ret, last->errorno_ret,
@@ -2826,20 +2848,62 @@ static void wm_adsp_state_poll_print_summary(struct wm_adsp *dsp,
 		  virt2_timestamp, virt2_timestamp_ret,
 		  virt2_clock_detect1, virt2_clock_detect1_ret,
 		  pll, pll_ret);
+
+	/* R4.10-P1: one line per cached sample, flushed only here
+	 * (never printed per sample while capturing).  Every value
+	 * carries its own read return code in parentheses; a failed
+	 * read therefore shows a non-zero ret next to whatever
+	 * stale/init value was in the field and must be read as
+	 * failed, not as a hardware value.  dsp_virt2_mbox_1 /
+	 * dsp_mbox_1 are -ENODATA on all but the first bit21
+	 * sample of the cycle. */
+	for (i = 0; i < dsp->state_poll_nsamples; i++) {
+		s = &dsp->state_poll_samples[i];
+		adsp_info(dsp,
+		  "CSPLPOLL sample=%u anchor=%s sched_offset_ms=%d sched_rel_resume_ms=%lld actual_rel_core_en_ms=%lld actual_rel_resume_ms=%lld halo_state=0x%x(%d) halo_heartbeat=0x%x(%d) cspl_state=0x%x(%d) cspl_errorno=0x%x(%d) cspl_mbox_sts_dsp_mbox_2_0x13004=0x%x(%d) irq1_status2=0x%x(%d) pwr_ctrl1_global_en=%u(%d) pll_clk_ctrl=0x%x(%d) clock_detect_1=0x%x(%d) dsp_virt2_mbox_1_0x13040=0x%x(%d) dsp_mbox_1_0x13000=0x%x(%d)\n",
+		  i, s->anchor[0] ? s->anchor : "?", s->sched_offset_ms,
+		  wm_adsp_state_poll_rel_ms(s->sched_ts, change_base),
+		  wm_adsp_state_poll_rel_ms(s->ts,
+					    dsp->state_poll_core_en_ts),
+		  wm_adsp_state_poll_rel_ms(s->ts, change_base),
+		  s->halo_state, s->halo_state_ret,
+		  s->halo_heartbeat, s->halo_heartbeat_ret,
+		  s->state, s->state_ret,
+		  s->errorno, s->errorno_ret,
+		  s->sts, s->sts_ret,
+		  s->irq1_status2, s->irq_ret,
+		  s->global_en, s->pwr_ret,
+		  s->pll_clk_ctrl, s->pll_ret,
+		  s->clock_detect1, s->clock_detect1_ret,
+		  s->virt2_mbox1, s->virt2_mbox1_ret,
+		  s->dsp_mbox1, s->dsp_mbox1_ret);
+	}
 }
 
-static void wm_adsp_state_poll_take_sample(struct wm_adsp *dsp)
+static bool wm_adsp_state_poll_take_sample(struct wm_adsp *dsp,
+					   const char *anchor,
+					   ktime_t sched_ts,
+					   int sched_offset_ms,
+					   bool virt2_capture)
 {
 	struct wm_adsp_state_poll_sample *s;
 	s32 state = 0, errorno = 0;
 	s32 halo_heartbeat = 0, halo_state = 0;
 	unsigned int sts = 0xFFFFFFFF, irq = 0, pwr = 0;
+	unsigned int pll = 0, clock_detect1 = 0;
+	unsigned int i;
 
 	if (dsp->state_poll_nsamples >= WM_ADSP_STATE_POLL_MAX_SAMPLES)
-		return;
+		return false;
 
 	s = &dsp->state_poll_samples[dsp->state_poll_nsamples];
+	memset(s, 0, sizeof(*s));
 	s->ts = ktime_get();
+	s->sched_ts = sched_ts;
+	s->sched_offset_ms = sched_offset_ms;
+	strscpy(s->anchor, anchor, sizeof(s->anchor));
+	s->virt2_mbox1_ret = -ENODATA;
+	s->dsp_mbox1_ret = -ENODATA;
 	s->state_ret = wm_adsp_read_ctl(dsp, "CSPL_STATE", &state,
 					sizeof(state));
 	s->state = be32_to_cpu(state);
@@ -2851,8 +2915,8 @@ static void wm_adsp_state_poll_take_sample(struct wm_adsp *dsp)
 	 * controls verified in the wmfw descriptors).  A frozen
 	 * heartbeat across the window distinguishes a hung
 	 * firmware from one that is alive but rejecting commands.
-	 * Two reads per 5ms sample do not materially change the
-	 * poll cadence; nothing is read when virt2_read is off. */
+	 * Nothing is read when virt2_read is off; the fields then
+	 * carry -ENODATA instead of a misleading zero. */
 	if (dsp->virt2_read) {
 		s->halo_heartbeat_ret = wm_adsp_read_ctl(dsp,
 			"HALO_HEARTBEAT", &halo_heartbeat,
@@ -2861,14 +2925,104 @@ static void wm_adsp_state_poll_take_sample(struct wm_adsp *dsp)
 		s->halo_state_ret = wm_adsp_read_ctl(dsp, "HALO_STATE",
 			&halo_state, sizeof(halo_state));
 		s->halo_state = be32_to_cpu(halo_state);
+	} else {
+		s->halo_heartbeat_ret = -ENODATA;
+		s->halo_state_ret = -ENODATA;
 	}
 	s->sts_ret = regmap_read(dsp->regmap, CS35L41_CSPL_MBOX_STS, &sts);
 	s->sts = sts;
 	s->irq_ret = regmap_read(dsp->regmap, CS35L41_IRQ1_STATUS2, &irq);
 	s->irq1_status2 = irq;
+	/* R4.10-P1 async late-ACK observation (replaces the removed
+	 * synchronous late wait in cs35l41_set_csplmboxcmd): on the
+	 * first post-RESUME sample that sees IRQ1_STATUS2 bit21,
+	 * read the VIRT2 payload (DSP_VIRT2_MBOX_1, 0x13040) and
+	 * DSP_MBOX_1 (0x13000) once.  Pure reads: no STATUS register
+	 * is written or cleared, so the ACK sticky is not consumed
+	 * here.  Event anchors before the RESUME command write do
+	 * not capture (a stale bit21 from a previous cycle would
+	 * otherwise suppress the real post-RESUME capture). */
+	if (virt2_capture && dsp->virt2_read && s->irq_ret == 0 &&
+	    (s->irq1_status2 & (1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT))) {
+		bool seen = false;
+
+		for (i = 0; i < dsp->state_poll_nsamples; i++) {
+			struct wm_adsp_state_poll_sample *p =
+				&dsp->state_poll_samples[i];
+
+			if (!p->irq_ret && (p->irq1_status2 &
+				  (1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT))) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen) {
+			s->virt2_mbox1_ret = regmap_read(dsp->regmap,
+				CS35L41_DSP_VIRT2_MBOX_1, &s->virt2_mbox1);
+			s->dsp_mbox1_ret = regmap_read(dsp->regmap,
+				CS35L41_DSP_MBOX_1, &s->dsp_mbox1);
+		}
+	}
 	s->pwr_ret = regmap_read(dsp->regmap, CS35L41_PWR_CTRL1, &pwr);
 	s->global_en = (pwr & CS35L41_GLOBAL_EN_MASK) ? 1 : 0;
+	s->pll_ret = regmap_read(dsp->regmap, CS35L41_PLL_CLK_CTRL,
+				 &pll);
+	s->pll_clk_ctrl = pll;
+	s->clock_detect1_ret = regmap_read(dsp->regmap,
+					   CS35L41_CLOCK_DETECT_1,
+					   &clock_detect1);
+	s->clock_detect1 = clock_detect1;
 	dsp->state_poll_nsamples++;
+	return true;
+}
+
+/* R4.10-P1: begin a state_poll cycle at dsp_load_ev POST_PMU
+ * entry (before wm_halo_event), resetting the sample buffer so
+ * synchronous CORE_EN/RESUME event anchors captured during the
+ * load path accumulate in the same cache the worker later
+ * extends.  Sleepable (DAPM event) context only: it syncs any
+ * previous cycle's worker first.  No-op when state_poll is off. */
+void wm_adsp_state_poll_begin(struct wm_adsp *dsp, unsigned int cycle)
+{
+	if (!dsp->state_poll || !dsp->state_poll_work_init)
+		return;
+
+	dsp->state_poll_active = false;
+	cancel_delayed_work_sync(&dsp->state_poll_work);
+	memset(dsp->state_poll_samples, 0, sizeof(dsp->state_poll_samples));
+	dsp->state_poll_nsamples = 0;
+	dsp->state_poll_cycle = cycle;
+	dsp->state_poll_next_offset = 0;
+	dsp->state_poll_start_ts = ktime_get();
+	dsp->state_poll_summary_done = false;
+	dsp->state_poll_early = true;
+}
+EXPORT_SYMBOL_GPL(wm_adsp_state_poll_begin);
+
+/* R4.10-P1: synchronous event-anchor sample (pre_core_en /
+ * post_core_en from wm_halo_event with pwr_lock held, matching
+ * the existing N5/N6 diag reads there; pre_resume /
+ * post_resume_return from cs35l41_dsp_load_ev).  Records only;
+ * never prints.  Ignored unless a cycle was begun (or the
+ * worker is running) and the summary has not been flushed. */
+void wm_adsp_state_poll_capture(struct wm_adsp *dsp, const char *anchor)
+{
+	if (!dsp->state_poll || !dsp->state_poll_work_init ||
+	    dsp->state_poll_summary_done)
+		return;
+	if (!dsp->state_poll_early && !dsp->state_poll_active)
+		return;
+
+	wm_adsp_state_poll_take_sample(dsp, anchor, ktime_set(0, 0), -1,
+				      !strcmp(anchor, "post_resume_return"));
+}
+EXPORT_SYMBOL_GPL(wm_adsp_state_poll_capture);
+
+static ktime_t wm_adsp_state_poll_resume_anchor(struct wm_adsp *dsp)
+{
+	if (!wm_adsp_state_poll_ts_unset(dsp->state_poll_resume_cmd_ts))
+		return dsp->state_poll_resume_cmd_ts;
+	return dsp->state_poll_start_ts;
 }
 
 static void wm_adsp_state_poll_work(struct work_struct *work)
@@ -2876,49 +3030,116 @@ static void wm_adsp_state_poll_work(struct work_struct *work)
 	struct delayed_work *dwork = to_delayed_work(work);
 	struct wm_adsp *dsp = container_of(dwork, struct wm_adsp,
 					   state_poll_work);
+	ktime_t anchor, sched, now, next_sched;
+	char name[24];
+	long long delay_ms;
 	bool buffer_full;
-	ktime_t deadline;
 
 	if (!dsp->state_poll_active)
 		return;
 
-	wm_adsp_state_poll_take_sample(dsp);
+	anchor = wm_adsp_state_poll_resume_anchor(dsp);
+	if (dsp->state_poll_next_offset >=
+	    WM_ADSP_STATE_POLL_NRESUME_OFFSETS) {
+		dsp->state_poll_active = false;
+		wm_adsp_state_poll_print_summary(dsp, "window_end");
+		return;
+	}
+
+	sched = ktime_add_ms(anchor,
+		wm_adsp_state_poll_resume_offsets_ms[
+			dsp->state_poll_next_offset]);
+	now = ktime_get();
+	if (ktime_compare(now, sched) < 0) {
+		/* Woken early: re-arm for the remaining time. */
+		delay_ms = (long long)ktime_to_ms(ktime_sub(sched, now));
+		schedule_delayed_work(&dsp->state_poll_work,
+				      msecs_to_jiffies((unsigned int)delay_ms));
+		return;
+	}
+	/* Safety bound: never let a stalled worker stretch the
+	 * cycle far past the last offset. */
+	if (wm_adsp_state_poll_rel_ms(now, anchor) >
+	    WM_ADSP_STATE_POLL_WINDOW_MS) {
+		dsp->state_poll_active = false;
+		wm_adsp_state_poll_print_summary(dsp, "window_end");
+		return;
+	}
+
+	snprintf(name, sizeof(name), "resume+%dms",
+		 wm_adsp_state_poll_resume_offsets_ms[
+			 dsp->state_poll_next_offset]);
+	wm_adsp_state_poll_take_sample(dsp, name, sched,
+		wm_adsp_state_poll_resume_offsets_ms[
+			dsp->state_poll_next_offset], true);
 
 	/* Cancelled concurrently: the cancel path prints the summary. */
 	if (!dsp->state_poll_active)
 		return;
 
+	dsp->state_poll_next_offset++;
 	buffer_full = dsp->state_poll_nsamples >=
 		      WM_ADSP_STATE_POLL_MAX_SAMPLES;
-	deadline = ktime_add_ms(dsp->state_poll_start_ts,
-				WM_ADSP_STATE_POLL_WINDOW_MS);
-	if (buffer_full || ktime_compare(ktime_get(), deadline) >= 0) {
+	if (buffer_full ||
+	    dsp->state_poll_next_offset >=
+		    WM_ADSP_STATE_POLL_NRESUME_OFFSETS) {
 		dsp->state_poll_active = false;
 		wm_adsp_state_poll_print_summary(dsp,
 			buffer_full ? "buffer_full" : "window_end");
 		return;
 	}
 
+	next_sched = ktime_add_ms(anchor,
+		wm_adsp_state_poll_resume_offsets_ms[
+			dsp->state_poll_next_offset]);
+	delay_ms = wm_adsp_state_poll_rel_ms(next_sched, ktime_get());
+	if (delay_ms < 0)
+		delay_ms = 0;
 	schedule_delayed_work(&dsp->state_poll_work,
-			      msecs_to_jiffies(WM_ADSP_STATE_POLL_INTERVAL_MS));
+			      msecs_to_jiffies((unsigned int)delay_ms));
 }
 
 void wm_adsp_state_poll_start(struct wm_adsp *dsp, unsigned int cycle,
 			      int extclk_freq)
 {
+	ktime_t anchor;
+	long long delay_ms;
+
 	if (!dsp->state_poll || !dsp->state_poll_work_init)
 		return;
 
 	cancel_delayed_work_sync(&dsp->state_poll_work);
 	dsp->state_poll_active = false;
-	memset(dsp->state_poll_samples, 0, sizeof(dsp->state_poll_samples));
-	dsp->state_poll_nsamples = 0;
+	/* Preserve synchronous event anchors captured since
+	 * wm_adsp_state_poll_begin() for this same cycle; otherwise
+	 * (no begin, or a different cycle) start a fresh buffer.
+	 * The preserved start timestamp is the begin time, so the
+	 * summary window_ms spans CORE_EN..last sample. */
+	if (!(dsp->state_poll_early && dsp->state_poll_cycle == cycle &&
+	      !dsp->state_poll_summary_done)) {
+		memset(dsp->state_poll_samples, 0,
+		       sizeof(dsp->state_poll_samples));
+		dsp->state_poll_nsamples = 0;
+		dsp->state_poll_start_ts = ktime_get();
+		dsp->state_poll_early = true;
+	}
 	dsp->state_poll_cycle = cycle;
 	dsp->state_poll_extclk_freq = extclk_freq;
-	dsp->state_poll_start_ts = ktime_get();
 	dsp->state_poll_summary_done = false;
+	dsp->state_poll_next_offset = 0;
 	dsp->state_poll_active = true;
-	schedule_delayed_work(&dsp->state_poll_work, 0);
+	/* First offset is anchored to the actual RESUME command
+	 * timestamp (already recorded by the mailbox helper); by
+	 * now it may already be in the past (ACK window), in which
+	 * case the worker captures immediately and the sample's
+	 * scheduled-vs-actual times show the lateness. */
+	anchor = wm_adsp_state_poll_resume_anchor(dsp);
+	delay_ms = wm_adsp_state_poll_resume_offsets_ms[0] -
+		wm_adsp_state_poll_rel_ms(ktime_get(), anchor);
+	if (delay_ms < 0)
+		delay_ms = 0;
+	schedule_delayed_work(&dsp->state_poll_work,
+			      msecs_to_jiffies((unsigned int)delay_ms));
 }
 EXPORT_SYMBOL_GPL(wm_adsp_state_poll_start);
 
@@ -2929,8 +3150,12 @@ void wm_adsp_state_poll_cancel(struct wm_adsp *dsp)
 	if (!dsp->state_poll_work_init)
 		return;
 
-	was_active = dsp->state_poll_active;
+	/* R4.10-P1: also flush a begun-but-never-started cycle
+	 * (event anchors only, e.g. a failed wait_ready) so early
+	 * samples are never silently dropped. */
+	was_active = dsp->state_poll_active || dsp->state_poll_early;
 	dsp->state_poll_active = false;
+	dsp->state_poll_early = false;
 	cancel_delayed_work_sync(&dsp->state_poll_work);
 	if (was_active && dsp->state_poll_nsamples &&
 	    !dsp->state_poll_summary_done)
@@ -4608,6 +4833,11 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 				(pll_ctrl & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0,
 				pll_ret);
 		}
+		/* R4.10-P1: pre-CORE_EN event anchor, immediately
+		 * before the CORE_EN write (pwr_lock held, as the
+		 * N5 diag reads above).  Record-only; the actual
+		 * timestamp is stored and flushed at window end. */
+		wm_adsp_state_poll_capture(dsp, "pre_core_en");
 		ret = regmap_update_bits(dsp->regmap,
 					 dsp->base + HALO_CCM_CORE_CONTROL,
 					 HALO_CORE_EN, HALO_CORE_EN);
@@ -4620,6 +4850,14 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 				  (long long)ktime_to_ms(
 					  dsp->state_poll_core_en_ts));
 		}
+		/* R4.10-P1: post-CORE_EN event anchor, immediately
+		 * after the CORE_EN write/timestamp and before any
+		 * further load-path work (buffer init, a future HALO
+		 * ready-wait inserted after this point, RESUME).  A
+		 * later-inserted wait therefore appears as the gap
+		 * between this sample and pre_resume, anchored to
+		 * the actual events rather than to load_ev entry. */
+		wm_adsp_state_poll_capture(dsp, "post_core_en");
 
 		if (dsp->firmwares[dsp->fw].num_caps != 0) {
 			ret = wm_adsp_buffer_init(dsp);

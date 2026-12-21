@@ -212,7 +212,7 @@ static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
 					*first_ret_out = first_ret;
 				if (i > 0)
 					dev_info(cs35l41->dev,
-						"CSPL STS ready after %u polls (cycle %u): sts=0x%x\n",
+						"CSPL STS ready after %u polls (cycle %u): dsp_mbox_2_cspl_mbox_sts_0x13004=0x%x\n",
 						i + 1, cs35l41->dsp_power_cycle, sts);
 				return 0;
 			}
@@ -235,10 +235,10 @@ static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
 		pll_ret = regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 					&pll);
 		dev_err(cs35l41->dev,
-			"CSPL STS diag (cycle %u): last=0x%x bus_ret=%d "
+			"CSPL STS diag (cycle %u): dsp_mbox_2_cspl_mbox_sts_0x13004_last=0x%x bus_ret=%d "
 			"first_ret=%d polls=%u "
 			"halo_booted=%d dsp_booted=%d dsp_running=%d "
-			"global_en=%u(%d) pll_force=%u(%d) "
+			"pwr_ctrl1_global_en=%u(%d) pll_clk_ctrl_force_bit16=%u(%d) "
 			"cspl_state=0x%x(%d) cspl_errorno=0x%x(%d)\n",
 			cs35l41->dsp_power_cycle, *sts_out, ret, first_ret, 100,
 			cs35l41->halo_booted, cs35l41->dsp.booted,
@@ -286,7 +286,7 @@ static void cs35l41_diag_vpbr(struct cs35l41_private *cs35l41,
 	unsigned int status1 = 0, raw1 = 0, vpbr_status = 0;
 	unsigned int vpbr_cfg = 0, pwr1 = 0, pwr3 = 0;
 	s32 state = 0, errorno = 0, vmon_low = 0, atten = 0;
-	int ret_status1, ret_raw1, ret_vs, ret_cfg, ret_pwr1;
+	int ret_status1, ret_raw1, ret_vs, ret_cfg, ret_pwr1, ret_pwr3;
 	int state_ret, errorno_ret, vmon_ret, atten_ret;
 
 	regcache_cache_bypass(cs35l41->regmap, true);
@@ -301,7 +301,7 @@ static void cs35l41_diag_vpbr(struct cs35l41_private *cs35l41,
 			CS35L41_IRQ1_STATUS1, &status1);
 	ret_raw1 = regmap_read(cs35l41->regmap,
 			CS35L41_IRQ1_RAW_STATUS1, &raw1);
-	regmap_read(cs35l41->regmap, CS35L41_PWR_CTRL3, &pwr3);
+	ret_pwr3 = regmap_read(cs35l41->regmap, CS35L41_PWR_CTRL3, &pwr3);
 	state_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE",
 			&state, sizeof(s32));
 	errorno_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_ERRORNO",
@@ -313,12 +313,12 @@ static void cs35l41_diag_vpbr(struct cs35l41_private *cs35l41,
 	dev_info(cs35l41->dev,
 		"VPBRDIAG cycle=%u phase=%s status1=0x%x(%d) raw1=0x%x(%d) "
 		"vpbr_status=0x%x(%d) vpbr_cfg=0x%x(%d) pwr1=0x%x(%d) "
-		"pwr3_vpbr_en=%u state=0x%x(%d) errorno=0x%x(%d) "
+		"pwr3_vpbr_en=%u(%d) state=0x%x(%d) errorno=0x%x(%d) "
 		"vmon_low=0x%x(%d) atten=0x%x(%d) fault=%u/%u\n",
 		cs35l41->dsp_power_cycle, phase, status1, ret_status1,
 		raw1, ret_raw1, vpbr_status, ret_vs, vpbr_cfg, ret_cfg,
 		pwr1, ret_pwr1,
-		(pwr3 & (1 << CS35L41_VPBR_EN_SHIFT)) ? 1 : 0,
+		(pwr3 & (1 << CS35L41_VPBR_EN_SHIFT)) ? 1 : 0, ret_pwr3,
 		be32_to_cpu(state), state_ret,
 		be32_to_cpu(errorno), errorno_ret,
 		be32_to_cpu(vmon_low), vmon_ret,
@@ -352,6 +352,14 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			cs35l41->dsp.state_poll_ack_start_ts = ktime_set(0, 0);
 			cs35l41->dsp.state_poll_ack_end_ts = ktime_set(0, 0);
 		}
+		/* R4.10-P1: begin the early state_poll cycle before
+		 * wm_halo_event so its synchronous pre/post CORE_EN
+		 * anchors land in the same buffer the RESUME-offset
+		 * worker later extends (the R4.9 worker started only
+		 * after set_csplmboxcmd returned, missing the first
+		 * ~101ms).  No-op when state_poll=0. */
+		wm_adsp_state_poll_begin(&cs35l41->dsp,
+					 cs35l41->dsp_power_cycle);
 		if (!cs35l41->halo_booted || !cs35l41->dsp.booted) {
 			ret = wm_halo_event(w, kcontrol, event);
 			if (ret) {
@@ -359,6 +367,10 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 					"wm_halo_event POST_PMU failed: %d (fw=%d)\n",
 					ret, cs35l41->dsp.fw);
 				cs35l41->halo_booted = false;
+				/* R4.10-P1: flush any early anchors
+				 * (e.g. pre_core_en) instead of dropping
+				 * them; no-op when state_poll=0. */
+				wm_adsp_state_poll_cancel(&cs35l41->dsp);
 				return ret;
 			}
 			cs35l41->halo_booted = true;
@@ -427,36 +439,54 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 					raw_sts_ret = regmap_read(cs35l41->regmap,
 						CS35L41_CSPL_MBOX_STS, &raw_sts);
 					dev_info(cs35l41->dev,
-						"DSP debug none_handshake: wait timeout sts=0x%x polls=%u first_ret=%d -> sent CSPL_MBOX_CMD_NONE ret=%d raw_sts_after=0x%x(%d) cycle=%u\n",
+						"DSP debug none_handshake: wait timeout dsp_mbox_2_cspl_mbox_sts_0x13004=0x%x polls=%u first_ret=%d -> sent CSPL_MBOX_CMD_NONE ret=%d dsp_mbox_2_cspl_mbox_sts_0x13004_after=0x%x(%d) cycle=%u\n",
 						fw_status, sts_polls,
 						wait_first_ret, ret, raw_sts,
 						raw_sts_ret,
 						cs35l41->dsp_power_cycle);
+					wm_adsp_state_poll_cancel(&cs35l41->dsp);
 					return ret;
 				}
 				dev_err(cs35l41->dev,
-					"CSPL status not ready (last=0x%x): %d\n",
+					"CSPL status not ready (dsp_mbox_2_cspl_mbox_sts_0x13004_last=0x%x): %d\n",
 					fw_status, ret);
+				wm_adsp_state_poll_cancel(&cs35l41->dsp);
 				return ret;
 			}
 			cs35l41->cspl_sts_last = fw_status;
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
+			/* R4.10-P1: pre-RESUME event anchor (after the
+			 * wait_ready poll above, immediately before the
+			 * mailbox command write).  If a HALO ready-wait
+			 * is inserted between CORE_EN and RESUME this
+			 * sample timestamps its end. */
+			wm_adsp_state_poll_capture(&cs35l41->dsp,
+						   "pre_resume");
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, cold_start,
 						      false);
+			/* R4.10-P1: post-RESUME-return event anchor.
+			 * With the synchronous late wait removed this
+			 * is ~5ms after the command on ACK timeout
+			 * (~1-2ms on ACK), not ~100ms. */
+			wm_adsp_state_poll_capture(&cs35l41->dsp,
+						   "post_resume_return");
 			dev_info(cs35l41->dev,
-				"CSPL mailbox start: sts=%u cmd=%d ret=%d cycle=%u\n",
+				"CSPL mailbox start: dsp_mbox_2_cspl_mbox_sts_0x13004=%u cmd=%d ret=%d cycle=%u\n",
 				fw_status, mboxcmd, ret,
 					cs35l41->dsp_power_cycle);
-			/* R4.6 state_poll: sample CSPL state for 250ms
-			 * starting now, on both success and failure (a
-			 * timed-out RESUME is exactly what must be timed).
+			/* R4.6 state_poll, R4.10-P1 anchoring: extend
+			 * the already-begun early buffer with
+			 * RESUME-relative offset samples (+5..+150ms
+			 * rel. the actual RESUME command timestamp),
+			 * on both success and failure (a timed-out
+			 * RESUME is exactly what must be timed).
 			 * No-op when state_poll=0. */
 			wm_adsp_state_poll_start(&cs35l41->dsp,
 						 cs35l41->dsp_power_cycle,
 						 cs35l41->extclk_freq);
 			if (ret) {
 				dev_err(cs35l41->dev,
-					"CSPL mailbox start failed (sts=%u cmd=%d): %d\n",
+					"CSPL mailbox start failed (dsp_mbox_2_cspl_mbox_sts_0x13004=%u cmd=%d): %d\n",
 					fw_status, mboxcmd, ret);
 				return ret;
 			}
@@ -598,7 +628,7 @@ static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41)
 				CS35L41_CSPL_MBOX_STS, &status);
 			if (ret < 0)
 				dev_err(cs35l41->dev,
-					"%s: mbox status read fail: %d\n",
+					"%s: dsp_mbox_2_cspl_mbox_sts_0x13004 read fail: %d\n",
 					"cs35l41_exit_hibernate", ret);
 			else if (status == CSPL_MBOX_STS_PAUSED)
 				woke = true;
@@ -2111,8 +2141,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	unsigned int ack_polls_max;
 	unsigned int ack_polls = 0;
 	unsigned int ack_at = 0;
-	/* R4.7 virt2_read observation (see poll loop below). */
-	bool late_virt2 = false;
 	ktime_t ack_poll_start_ts = ktime_set(0, 0);
 
 	/* R4.5 H2: only a cold-start RESUME (firmware CORE_EN ran in
@@ -2213,20 +2241,27 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 				if (cs35l41->dsp.virt2_read) {
 					unsigned int virt2_payload = 0;
 					unsigned int mbox1_val = 0;
+					int virt2_payload_ret, mbox1_ret;
 					long long ack_ms;
 
-					regmap_read(cs35l41->regmap,
+					virt2_payload_ret = regmap_read(cs35l41->regmap,
 						CS35L41_DSP_VIRT2_MBOX_1,
 						&virt2_payload);
-					regmap_read(cs35l41->regmap,
+					mbox1_ret = regmap_read(cs35l41->regmap,
 						CS35L41_DSP_MBOX_1, &mbox1_val);
 					ack_ms = (long long)ktime_to_ms(
 						ktime_sub(ktime_get(),
 							  ack_poll_start_ts));
+					/* R4.10-P1: mbox1_val is a
+					 * DSP_MBOX_1 (0x13000) read, not the
+					 * CSPL mailbox status (DSP_MBOX_2,
+					 * 0x13004, read only below); each
+					 * value carries its read ret. */
 					dev_info(cs35l41->dev,
-						"VIRT2DIAG cmd=%d virt2_mbox1=0x%08x mbox_sts=0x%08x ack_ms=%d\n",
-						cmd, virt2_payload, mbox1_val,
-						(int)ack_ms);
+						"VIRT2DIAG cmd=%d dsp_virt2_mbox_1_0x13040=0x%08x(%d) dsp_mbox_1_0x13000=0x%08x(%d) ack_ms=%d\n",
+						cmd, virt2_payload,
+						virt2_payload_ret, mbox1_val,
+						mbox1_ret, (int)ack_ms);
 				}
 				regmap_write(cs35l41->regmap,
 						CS35L41_IRQ1_STATUS2,
@@ -2242,52 +2277,20 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 		     cmd == CSPL_MBOX_CMD_REINIT))
 			cs35l41->dsp.state_poll_ack_end_ts = ktime_get();
 
-		/* R4.7 virt2_read observation extension, RESUME only
-		 * (the cmd whose ACK budget resume_ack_ms governs;
-		 * the initial window above is unchanged): keep
-		 * polling bit21 until 100 polls (~100ms from ACK-poll
-		 * start) so a late VIRT2 write is timestamped and its
-		 * payload read once.  This never converts a late
-		 * arrival into an ACK: ack stays false, bit21 is not
-		 * cleared here, and the return below stays the R4.6
-		 * timeout error (-ETIMEDOUT, forced for the late case
-		 * further down). */
-		if (!ack && cs35l41->dsp.virt2_read &&
-		    cmd == CSPL_MBOX_CMD_RESUME) {
-			while (ack_polls < 100) {
-				unsigned int late_sts = 0;
-
-				ack_polls++;
-				usleep_range(1000, 1010);
-				if (regmap_read(cs35l41->regmap,
-						CS35L41_IRQ1_STATUS2,
-						&late_sts) < 0)
-					continue;
-				if (!(late_sts &
-				      (1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT)))
-					continue;
-				{
-					unsigned int virt2_payload = 0;
-					unsigned int mbox1_val = 0;
-					long long at_ms;
-
-					regmap_read(cs35l41->regmap,
-						CS35L41_DSP_VIRT2_MBOX_1,
-						&virt2_payload);
-					regmap_read(cs35l41->regmap,
-						CS35L41_DSP_MBOX_1, &mbox1_val);
-					at_ms = (long long)ktime_to_ms(
-						ktime_sub(ktime_get(),
-							  ack_poll_start_ts));
-					dev_info(cs35l41->dev,
-						"LATEVIRT2 cmd=%d virt2=0x%08x sts=0x%08x at_ms=%d\n",
-						cmd, virt2_payload, mbox1_val,
-						(int)at_ms);
-				}
-				late_virt2 = true;
-				break;
-			}
-		}
+		/* R4.10-P1: the R4.7 synchronous late-ACK observation
+		 * loop (poll bit21 out to 100 polls, ~95ms) is removed:
+		 * it blocked this POST_PMU/DAPM path (and therefore
+		 * GLOBAL_EN/DAPM completion for every later widget)
+		 * and, by delaying wm_adsp_state_poll_start() until
+		 * it finished, pushed the first CSPLPOLL sample to
+		 * ~+101ms after CORE_EN.  A late bit21/VIRT2 arrival
+		 * is now observed asynchronously by the state_poll
+		 * worker (read-only IRQ1_STATUS2 samples at
+		 * RESUME-relative offsets; first bit21 sample reads
+		 * DSP_VIRT2_MBOX_1/DSP_MBOX_1 once without clearing
+		 * anything).  The normal ACK window and all return
+		 * values below are unchanged; a late arrival can no
+		 * longer hold up, or be mistaken for, this command. */
 
 		if (!ack)
 			dev_err(cs35l41->dev,
@@ -2335,14 +2338,14 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			}
 			if (sts_ret < 0) {
 				dev_err(cs35l41->dev,
-					"Failed to read CSPL_MBOX_STS: %d\n",
+					"Failed to read CSPL_MBOX_STS (DSP_MBOX_2, 0x13004): %d\n",
 					sts_ret);
 			} else {
 				if (final_sts <= CSPL_MBOX_STS_HIBERNATE)
 					cs35l41->cspl_sts_last = final_sts;
 				if (!matched)
 					dev_err(cs35l41->dev,
-						"Failed to set mailbox(cmd: %u, sts: %u)\n",
+						"Failed to set mailbox(cmd: %u, dsp_mbox_2_cspl_mbox_sts_0x13004: %u)\n",
 						cmd, final_sts);
 			}
 		} else {
@@ -2353,7 +2356,7 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 				CS35L41_CSPL_MBOX_STS, &sts);
 			if (sts_ret < 0) {
 				dev_err(cs35l41->dev,
-					"Failed to read CSPL_MBOX_STS: %d\n",
+					"Failed to read CSPL_MBOX_STS (DSP_MBOX_2, 0x13004): %d\n",
 					sts_ret);
 			} else {
 				polls = 1;
@@ -2365,7 +2368,7 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 						cmd,
 						(enum cs35l41_cspl_mboxstate)sts))
 					dev_err(cs35l41->dev,
-						"Failed to set mailbox(cmd: %u, sts: %u)\n",
+						"Failed to set mailbox(cmd: %u, dsp_mbox_2_cspl_mbox_sts_0x13004: %u)\n",
 						cmd, sts);
 			}
 		}
@@ -2384,13 +2387,12 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			-ETIMEDOUT : -ENOMSG;
 	else
 		ret = first_ret;
-	/* R4.7: a late VIRT2 observed by the extension above is
-	 * still a timeout, never a success; keep the R4.6 timeout
-	 * error -ETIMEDOUT even when the final STS read no longer
-	 * matches the expected state (otherwise -ENOMSG).  Bus
-	 * errors computed above keep their priority. */
-	if (late_virt2 && (ret == -ETIMEDOUT || ret == -ENOMSG))
-		ret = -ETIMEDOUT;
+	/* R4.10-P1: the R4.7 late-VIRT2 -ETIMEDOUT forcing is gone
+	 * with the synchronous late loop; a no-ACK command now
+	 * returns -ETIMEDOUT when the (immediate) final STS read
+	 * matches the expected state and -ENOMSG otherwise, as in
+	 * every non-late path before.  Bus-error priority above is
+	 * unchanged. */
 	if (!ret && mask_ret < 0)
 		ret = mask_ret;
 
@@ -2399,12 +2401,12 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	diag_errorno_ret = wm_adsp_read_ctl(&cs35l41->dsp,
 			"CSPL_ERRORNO", &diag_errorno, sizeof(s32));
 	dev_info(cs35l41->dev,
-		"CSPL mbox diag: cycle=%u cmd=%d ack=%d first_sts=0x%x "
-		"final_sts=0x%x polls=%u wait_ms=%u ret=%d first_ret=%d "
+		"CSPL mbox diag: cycle=%u cmd=%d ack=%d dsp_mbox_2_cspl_mbox_sts_0x13004_first=0x%x "
+		"dsp_mbox_2_cspl_mbox_sts_0x13004_final=0x%x polls=%u wait_ms=%u ret=%d first_ret=%d sts_ret=%d "
 		"mask_ret=%d cold=%d ack_polls=%u ack_at=%u ack_max=%u cspl_state=0x%x(%d) cspl_errorno=0x%x(%d)\n",
 		cs35l41->dsp_power_cycle, cmd, ack ? 1 : 0,
 		first_sts, final_sts, polls, polls > 1 ? polls - 1 : 0,
-		ret, first_ret, mask_ret,
+		ret, first_ret, sts_ret, mask_ret,
 			cold_start ? 1 : 0, ack_polls, ack_at,
 			ack_polls_max,
 				be32_to_cpu(diag_state), diag_state_ret,
