@@ -129,6 +129,16 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 		} else
 			cs35l41->dsp.booted = true;
 
+		/* R4.10-P3 startup_mode: event-order diagnostic
+		 * (DSPINITDIAG-style tag, always on like the existing
+		 * DSPINITDIAG lines; return code unchanged, always 0
+		 * here as before). */
+		dev_info(cs35l41->dev,
+			 "DAPMORDER widget=DSP1 Preloader event=PRE_PMU halo_booted=%d booted=%d running=%d startup_mode=%u pending_resume=%d cycle=%u ret=0\n",
+			 cs35l41->halo_booted, cs35l41->dsp.booted,
+			 cs35l41->dsp.running, cs35l41->dsp_startup_mode,
+			 cs35l41->cold_pending_resume ? 1 : 0,
+			 cs35l41->dsp_power_cycle);
 		return 0;
 	case SND_SOC_DAPM_PRE_PMD:
 		if (cs35l41->halo_booted == false) {
@@ -152,10 +162,25 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 			 * PRE_PMD clears dsp.running */
 			wm_halo_early_event(w, kcontrol, event);
 			wm_halo_event(w, kcontrol, event);
+			/* R4.10-P3 startup_mode: this is the full
+			 * PRE_PMD teardown (core stopped, booted/
+			 * running cleared by the calls above), so
+			 * any deferred cold RESUME is abandoned. */
+			cs35l41->cold_pending_resume = false;
 		} else {
 			dev_info(cs35l41->dev,
 				"DSP1 PRE_PMD: halo_booted, keeping firmware loaded\n");
 		}
+		/* R4.10-P3 startup_mode: event-order diagnostic
+		 * (see PRE_PMU note; return code unchanged).  In
+		 * the keep-loaded branch pending_resume survives
+		 * by design (warm retention). */
+		dev_info(cs35l41->dev,
+			 "DAPMORDER widget=DSP1 Preloader event=PRE_PMD halo_booted=%d booted=%d running=%d startup_mode=%u pending_resume=%d cycle=%u ret=0\n",
+			 cs35l41->halo_booted, cs35l41->dsp.booted,
+			 cs35l41->dsp.running, cs35l41->dsp_startup_mode,
+			 cs35l41->cold_pending_resume ? 1 : 0,
+			 cs35l41->dsp_power_cycle);
 	default:
 		return 0;
 	}
@@ -439,6 +464,14 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		 * ~101ms).  No-op when state_poll=0. */
 		wm_adsp_state_poll_begin(&cs35l41->dsp,
 					 cs35l41->dsp_power_cycle);
+		/* R4.10-P3 startup_mode: event-order diagnostic
+		 * entry snapshot (return codes unchanged below). */
+		dev_info(cs35l41->dev,
+			 "DAPMORDER widget=DSP1 event=POST_PMU entry halo_booted=%d booted=%d running=%d startup_mode=%u pending_resume=%d cycle=%u\n",
+			 cs35l41->halo_booted, cs35l41->dsp.booted,
+			 cs35l41->dsp.running, cs35l41->dsp_startup_mode,
+			 cs35l41->cold_pending_resume ? 1 : 0,
+			 cs35l41->dsp_power_cycle);
 		if (!cs35l41->halo_booted || !cs35l41->dsp.booted) {
 			ret = wm_halo_event(w, kcontrol, event);
 			if (ret) {
@@ -450,10 +483,18 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				 * (e.g. pre_core_en) instead of dropping
 				 * them; no-op when state_poll=0. */
 				wm_adsp_state_poll_cancel(&cs35l41->dsp);
+				dev_info(cs35l41->dev,
+					 "DAPMORDER widget=DSP1 event=POST_PMU cold=1 wm_halo_event failed cycle=%u ret=%d\n",
+					 cs35l41->dsp_power_cycle, ret);
 				return ret;
 			}
 			cs35l41->halo_booted = true;
 			cold_start = true;
+			/* R4.10-P3 startup_mode: a fresh cold load
+			 * abandons any stale pending RESUME from a
+			 * previous life; mode 1/2 sets it again at
+			 * the send site below if applicable. */
+			cs35l41->cold_pending_resume = false;
 			dev_info(cs35l41->dev,
 				 "HALO booted (fw=%d, running=%d)\n",
 				 cs35l41->dsp.fw, cs35l41->dsp.running);
@@ -530,12 +571,30 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 						raw_sts_ret,
 						cs35l41->dsp_power_cycle);
 					wm_adsp_state_poll_cancel(&cs35l41->dsp);
+					/* R4.10-P3 startup_mode: event-order
+					 * diagnostic; ret unchanged.  Note
+					 * pending_resume is untouched here:
+					 * a wait_ready timeout means no
+					 * RESUME was sent this cycle. */
+					dev_info(cs35l41->dev,
+						 "DAPMORDER widget=DSP1 event=POST_PMU cold=%d wait_ready timeout none_handshake cycle=%u ret=%d pending_resume=%d\n",
+						 cold_start ? 1 : 0,
+						 cs35l41->dsp_power_cycle, ret,
+						 cs35l41->cold_pending_resume ? 1 : 0);
 					return ret;
 				}
 				dev_err(cs35l41->dev,
 					"CSPL status not ready (dsp_mbox_2_cspl_mbox_sts_0x13004_last=0x%x): %d\n",
 					fw_status, ret);
 				wm_adsp_state_poll_cancel(&cs35l41->dsp);
+				/* R4.10-P3 startup_mode: event-order
+				 * diagnostic; ret unchanged (see the
+				 * none_handshake note above). */
+				dev_info(cs35l41->dev,
+					 "DAPMORDER widget=DSP1 event=POST_PMU cold=%d wait_ready failed sts=0x%x polls=%u cycle=%u ret=%d pending_resume=%d\n",
+					 cold_start ? 1 : 0, fw_status, sts_polls,
+					 cs35l41->dsp_power_cycle, ret,
+					 cs35l41->cold_pending_resume ? 1 : 0);
 				return ret;
 			}
 			cs35l41->cspl_sts_last = fw_status;
@@ -547,6 +606,110 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			 * sample timestamps its end. */
 			wm_adsp_state_poll_capture(&cs35l41->dsp,
 						   "pre_resume");
+			/* R4.10-P3 startup_mode */
+			if (cold_start &&
+			    cs35l41->dsp_startup_mode == 1 &&
+			    mboxcmd == CSPL_MBOX_CMD_RESUME) {
+				/*
+				 * Mode 1 (defer cold RESUME; upstream
+				 * ASoC cs35l41_dsp_audio_ev shape: the
+				 * !running-at-entry cycle only runs
+				 * the core, RESUME belongs to a later
+				 * running-at-entry cycle): firmware
+				 * load + CORE_EN are already done
+				 * above; send nothing this cycle.
+				 * Main AMP POST_PMU still runs next
+				 * in DAPM order.  No state_poll: it
+				 * is anchored to a RESUME cmd that
+				 * was not sent.
+				 */
+				cs35l41->cold_pending_resume = true;
+				dev_info(cs35l41->dev,
+					 "DAPMORDER widget=DSP1 event=POST_PMU startup_mode=1 cold=1 defer RESUME sts=%u cmd=%d pending_resume=1 cycle=%u ret=0\n",
+					 fw_status, mboxcmd,
+					 cs35l41->dsp_power_cycle);
+				/* R4.10 merge: flush the begun
+				 * early-anchor buffer. */
+				wm_adsp_state_poll_cancel(&cs35l41->dsp);
+				return 0;
+			}
+			/* R4.10-P3 startup_mode */
+			if (cold_start &&
+			    cs35l41->dsp_startup_mode == 2 &&
+			    mboxcmd == CSPL_MBOX_CMD_RESUME) {
+				/*
+				 * Mode 2 (PAUSE-first, Linux HDA
+				 * cs35l41_hda init pattern: run core,
+				 * wait HALO_RUN, check MBOX_STS, send
+				 * PAUSE; RESUME only at playback):
+				 * PROTOCOL-UNCONFIRMED for the Lenovo
+				 * CSPL firmware -- stock Lenovo sends
+				 * a single RESUME at load and never
+				 * PAUSE-first; R4.9 evidence only
+				 * shows PAUSE acked (bit21, STS still
+				 * 0xFFFFFFFF) after ERROR.  Behind
+				 * mode 2 only; default 0 is stock.
+				 * The PAUSE result below is
+				 * propagated unchanged; pending
+				 * stays set either way so the next
+				 * stream start retries the RESUME
+				 * under the CSPL_STATE gate.
+				 */
+				mboxcmd = CSPL_MBOX_CMD_PAUSE;
+				cs35l41->cold_pending_resume = true;
+				dev_info(cs35l41->dev,
+					 "DAPMORDER widget=DSP1 event=POST_PMU startup_mode=2 cold=1 PAUSE-first sts=%u cmd=%d pending_resume=1 cycle=%u\n",
+					 fw_status, mboxcmd,
+					 cs35l41->dsp_power_cycle);
+			} else if (!cold_start &&
+				   cs35l41->cold_pending_resume &&
+				   (cs35l41->dsp_startup_mode == 1 ||
+				    cs35l41->dsp_startup_mode == 2) &&
+				   mboxcmd == CSPL_MBOX_CMD_RESUME) {
+				/*
+				 * Playback-stage RESUME owed from a
+				 * mode 1/2 cold start: send it only
+				 * when CSPL_STATE reads RUNNING(0)
+				 * (CSPL_ST_RUNNING, the stock
+				 * fast-switch verify value).  A bus
+				 * error here is returned as-is; any
+				 * other state (ERROR=1 in R4.9) is
+				 * logged and not forced.  Pending
+				 * stays set on both failures so a
+				 * later cycle can retry after a
+				 * reset/recovery; it is cleared
+				 * below only on a successful send.
+				 */
+				s32 cspl_state = 0, cspl_errorno = 0;
+				int state_ret, errorno_ret;
+
+				state_ret = wm_adsp_read_ctl(&cs35l41->dsp,
+					"CSPL_STATE", &cspl_state,
+					sizeof(s32));
+				errorno_ret = wm_adsp_read_ctl(&cs35l41->dsp,
+					"CSPL_ERRORNO", &cspl_errorno,
+					sizeof(s32));
+				dev_info(cs35l41->dev,
+					 "DAPMORDER widget=DSP1 event=POST_PMU startup_mode=%u pending RESUME gate cspl_state=0x%x(%d) cspl_errorno=0x%x(%d) sts=%u cycle=%u\n",
+					 cs35l41->dsp_startup_mode,
+					 be32_to_cpu(cspl_state), state_ret,
+					 be32_to_cpu(cspl_errorno), errorno_ret,
+					 fw_status,
+					 cs35l41->dsp_power_cycle);
+				if (state_ret)
+					return state_ret;
+				if (be32_to_cpu(cspl_state) !=
+				    CSPL_ST_RUNNING) {
+					dev_err(cs35l41->dev,
+						"DAPMORDER widget=DSP1 event=POST_PMU startup_mode=%u pending RESUME blocked cspl_state=0x%x errorno=0x%x cycle=%u ret=-ENOMSG\n",
+						cs35l41->dsp_startup_mode,
+						be32_to_cpu(cspl_state),
+						be32_to_cpu(cspl_errorno),
+						cs35l41->dsp_power_cycle);
+					return -ENOMSG;
+				}
+			}
+			/* R4.10-P3 startup_mode (end) */
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, cold_start,
 						      false);
 			/* R4.10-P1: post-RESUME-return event anchor.
@@ -573,9 +736,35 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				dev_err(cs35l41->dev,
 					"CSPL mailbox start failed (dsp_mbox_2_cspl_mbox_sts_0x13004=%u cmd=%d): %d\n",
 					fw_status, mboxcmd, ret);
+				/* R4.10-P3 startup_mode: event-order
+				 * diagnostic; ret unchanged.  Pending
+				 * stays set on failure (mode 1 warm
+				 * RESUME / mode 2 cold PAUSE retry
+				 * next cycle under the gate). */
+				dev_info(cs35l41->dev,
+					 "DAPMORDER widget=DSP1 event=POST_PMU cold=%d mailbox start failed sts=%u cmd=%d startup_mode=%u pending_resume=%d cycle=%u ret=%d\n",
+					 cold_start ? 1 : 0, fw_status, mboxcmd,
+					 cs35l41->dsp_startup_mode,
+					 cs35l41->cold_pending_resume ? 1 : 0,
+					 cs35l41->dsp_power_cycle, ret);
 				return ret;
 			}
+			/* R4.10-P3 startup_mode: a successful
+			 * RESUME/REINIT send discharges the pending
+			 * playback-stage RESUME.  PAUSE (mode 2 cold
+			 * only in this function) deliberately does
+			 * not: the RESUME is still owed. */
+			if (mboxcmd != CSPL_MBOX_CMD_PAUSE)
+				cs35l41->cold_pending_resume = false;
 		}
+		/* R4.10-P3 startup_mode: event-order diagnostic;
+		 * ret unchanged (0 on this path). */
+		dev_info(cs35l41->dev,
+			 "DAPMORDER widget=DSP1 event=POST_PMU exit cold=%d running=%d startup_mode=%u pending_resume=%d cycle=%u ret=%d\n",
+			 cold_start ? 1 : 0, cs35l41->dsp.running,
+			 cs35l41->dsp_startup_mode,
+			 cs35l41->cold_pending_resume ? 1 : 0,
+			 cs35l41->dsp_power_cycle, ret);
 		return ret;
 	default:
 		return 0;
@@ -641,6 +830,13 @@ static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41)
 
 	regcache_cache_only(cs35l41->regmap, true);
 	cs35l41->hibernate_state = CS35L41_HIBERNATE_STANDBY;
+	/* R4.10-P3 startup_mode: hibernate entry is a full core
+	 * power-down (cache-only, HIBERNATE mailbox cmd above),
+	 * so a deferred cold RESUME does not survive it.  The
+	 * next POST_PMU after hibernate exit takes the stock
+	 * warm path.  (Hibernate is INCOMPATIBLE/disabled on
+	 * the TB-J716F DT; this is lifecycle hygiene only.) */
+	cs35l41->cold_pending_resume = false;
 
 	return 0;
 }
@@ -1001,6 +1197,50 @@ static int cs35l41_dsp_resume_ack_put(struct snd_kcontrol *kcontrol,
 	cs35l41->dsp_resume_ack_ms = v;
 	dev_info(cs35l41->dev,
 		"DSP debug resume_ack_ms=%ld (applies next DSP power-up)\n", v);
+	return 0;
+}
+
+/* R4.10-P3 startup_mode */
+static int cs35l41_dsp_startup_mode_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp_startup_mode;
+
+	return 0;
+}
+
+/*
+ * R4.10-P3 startup_mode: 0 = stock (exact pre-R4.10 Lenovo
+ * flow, default), 1 = defer cold RESUME to the next stream
+ * start, 2 = PAUSE-first on cold (PROTOCOL-UNCONFIRMED for
+ * Lenovo CSPL firmware, see the send-site comment in
+ * cs35l41_dsp_load_ev).  Changing the mode abandons any
+ * pending deferred RESUME (cleared + logged below) so a
+ * stale pending flag can never gate a later stock cycle;
+ * the next cold load under the new mode re-arms it.
+ */
+static int cs35l41_dsp_startup_mode_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+	bool was_pending = cs35l41->cold_pending_resume;
+
+	if (v < 0 || v > 2)
+		return -EINVAL;
+	cs35l41->dsp_startup_mode = v;
+	cs35l41->cold_pending_resume = false;
+	dev_info(cs35l41->dev,
+		 "DSP debug startup_mode=%ld (applies next DSP power-up) pending_resume_cleared=%d\n",
+		 v, was_pending ? 1 : 0);
 	return 0;
 }
 
@@ -1719,6 +1959,11 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 		member->dsp.booted = false;
 		member->dsp.running = false;
 		member->cspl_sts_last = -1;
+		/* R4.10-P3 startup_mode: amp reset reloads the
+		 * firmware on the next DSP1 power-up, so any
+		 * deferred cold RESUME is abandoned (all group
+		 * members, like the state cleared above). */
+		member->cold_pending_resume = false;
 
 		if (reset_gpio) {
 			regcache_cache_only(member->regmap, true);
@@ -2762,6 +3007,10 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Resume Ack Ms", SND_SOC_NOPM, 0, 20, 0,
 				cs35l41_dsp_resume_ack_get,
 				cs35l41_dsp_resume_ack_put),
+			/* R4.10-P3 startup_mode */
+			SOC_SINGLE_EXT("DSP Debug Startup Mode", SND_SOC_NOPM, 0, 2, 0,
+				cs35l41_dsp_startup_mode_get,
+				cs35l41_dsp_startup_mode_put),
 			SOC_SINGLE_EXT("DSP Debug W1 Prewrite", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_w1_prewrite_get,
 				cs35l41_dsp_w1_prewrite_put),
@@ -3349,6 +3598,18 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		ret = -EINVAL;
 	}
 
+	/* R4.10-P3 startup_mode: event-order diagnostic exit
+	 * log (paired with the "%s: event = %d" entry log;
+	 * ret unchanged -- in particular a POST_PMD PAUSE/
+	 * STOP_PRE_REINIT failure still propagates exactly
+	 * as before, and GLOBAL_EN/extclk handling above is
+	 * already done regardless of that ret). */
+	dev_info(cs35l41->dev,
+		 "DAPMORDER widget=Main AMP event=%d mboxcmd=%d halo_booted=%d running=%d startup_mode=%u pending_resume=%d cycle=%u ret=%d\n",
+		 event, mboxcmd, cs35l41->halo_booted,
+		 cs35l41->dsp.running, cs35l41->dsp_startup_mode,
+		 cs35l41->cold_pending_resume ? 1 : 0,
+		 cs35l41->dsp_power_cycle, ret);
 	return ret;
 }
 
@@ -4987,6 +5248,10 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	cs35l41->hibernate_force_wake = false;
 	cs35l41->cspl_sts_last = -1;
 	cs35l41->dsp_resume_ack_ms = 5;
+	/* R4.10-P3 startup_mode: default 0 = exact stock
+	 * Lenovo flow (cold RESUME in the same DSP1 POST_PMU). */
+	cs35l41->dsp_startup_mode = 0;
+	cs35l41->cold_pending_resume = false;
 	/* -1 sentinels for the restore() guards (stock inits these
 	 * to -1 for B2; unify for all revisions so restore() never
 	 * programs an unset cached field).

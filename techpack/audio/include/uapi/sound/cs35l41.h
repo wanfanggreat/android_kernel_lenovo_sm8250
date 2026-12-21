@@ -124,6 +124,20 @@ struct cs35l41_private {
 	/* R4.5 H2 debug switch: RESUME ACK budget in ms (5 or 20,
 	 * default 5); only cold-start RESUME may use 20. */
 	unsigned int dsp_resume_ack_ms;
+	/* R4.10-P3 startup_mode: 0 = stock (cold RESUME in the same
+	 * DSP1 POST_PMU, default), 1 = defer cold RESUME to the next
+	 * stream start, 2 = PAUSE-first on cold (PROTOCOL-
+	 * UNCONFIRMED for Lenovo CSPL firmware, see cs35l41.c).
+	 * Set via the "DSP Debug Startup Mode" kcontrol. */
+	unsigned int dsp_startup_mode;
+	/* R4.10-P3: a cold load completed under mode 1/2 and the
+	 * playback-stage RESUME is still owed on a later stream
+	 * start.  Per cs35l41_private (= per amp/chip instance).
+	 * Cleared by a successful RESUME/REINIT send, a mode
+	 * change, amp reset, hibernate entry, a fresh cold load,
+	 * or the full PRE_PMD teardown; survives a warm
+	 * Main AMP POST_PMD (PAUSE) by design. */
+	bool cold_pending_resume;
 };
 
 int cs35l41_probe(struct cs35l41_private *cs35l41,
