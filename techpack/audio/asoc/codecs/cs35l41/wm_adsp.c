@@ -27,6 +27,9 @@
 #include <linux/string.h>
 #include <linux/workqueue.h>
 #include <linux/debugfs.h>
+#include <linux/atomic.h>
+#include <linux/fs.h>
+#include <linux/mutex.h>
 #include <sound/core.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
@@ -2728,6 +2731,24 @@ EXPORT_SYMBOL_GPL(wm_adsp_read_ctl);
  * sample + up to 5 post-error samples) and stops sampling for
  * the cycle.  Early samples never perform the new reads, so
  * the 0..300ms window is unchanged.
+ *
+ * R4.12-P5 gap fix: the 250ms early safety bound used to print
+ * the summary and stop, so amps whose sampling slipped past
+ * 250ms never entered the runtime phase and flips in/near that
+ * window got neither a snapshot nor a runtime record (R4.11
+ * A-boot1: flipped SPK2/SPK3 had zero CSPLRT lines).  The
+ * safety-bound exit (and the other early exits) now transition
+ * into the runtime phase -- seeding prev_state from the last
+ * valid early sample -- whenever the runtime poll is on; a
+ * 0->1 flip already present in the early samples (including
+ * one first seen by the last early sample) arms the same
+ * snapshot path with the early samples as pre/error entries.
+ * Hard stops remain only for an invalid anchor and cancel.
+ * Runtime active iff state_poll && state_poll_runtime_poll;
+ * with the latter off the early window stops exactly as
+ * pre-R4.11.  CSPLRT/CSPLSNAP headers additionally carry
+ * boot_id / dev_name / i2c_addr / spk / core_en_seq order-diag
+ * fields (all local state, no new bus reads).
  */
 static bool wm_adsp_state_poll_ts_unset(ktime_t ts)
 {
@@ -2740,6 +2761,103 @@ static long long wm_adsp_state_poll_rel_ms(ktime_t ts, ktime_t base)
 	    wm_adsp_state_poll_ts_unset(base))
 		return -1;
 	return (long long)ktime_to_ms(ktime_sub(ts, base));
+}
+
+/* R4.12-P5 order-diag enrichment for CSPLRT/CSPLSNAP headers.
+ * boot_id: read once per boot from
+ * /proc/sys/kernel/random/boot_id and cached; sleepable
+ * contexts only (wm_halo_init probe, state_poll_begin, worker
+ * and cancel print paths).  A failed read (e.g. procfs not yet
+ * mounted at probe time) leaves "unknown" and is retried at
+ * the next first use; it never fails the caller.
+ * CORE_EN rank: module-static counter incremented at the
+ * HALO_CORE_EN write in wm_halo_event() (the counter must live
+ * in this file, which owns that write and is a separate module
+ * from cs35l41.c; the rank reaches the sample printers via
+ * dsp->state_poll_core_en_seq). */
+static char wm_adsp_state_poll_boot_id_str[40] = "unknown";
+static bool wm_adsp_state_poll_boot_id_cached;
+static DEFINE_MUTEX(wm_adsp_state_poll_boot_id_lock);
+static atomic_t wm_adsp_state_poll_core_en_counter = ATOMIC_INIT(0);
+
+static const char *wm_adsp_state_poll_get_boot_id(void)
+{
+	struct file *f;
+	char buf[40];
+	loff_t pos = 0;
+	ssize_t n;
+	unsigned int i;
+
+	mutex_lock(&wm_adsp_state_poll_boot_id_lock);
+	if (!wm_adsp_state_poll_boot_id_cached) {
+		f = filp_open("/proc/sys/kernel/random/boot_id",
+			      O_RDONLY, 0);
+		if (!IS_ERR(f)) {
+			memset(buf, 0, sizeof(buf));
+			n = kernel_read(f, buf, sizeof(buf) - 1, &pos);
+			filp_close(f, NULL);
+			if (n > 0) {
+				for (i = 0; i < sizeof(buf) && buf[i]; i++) {
+					if (buf[i] == '\n' || buf[i] == '\r') {
+						buf[i] = '\0';
+						break;
+					}
+				}
+				if (buf[0]) {
+					strscpy(wm_adsp_state_poll_boot_id_str,
+						buf,
+						sizeof(wm_adsp_state_poll_boot_id_str));
+					wm_adsp_state_poll_boot_id_cached = true;
+				}
+			}
+		}
+	}
+	mutex_unlock(&wm_adsp_state_poll_boot_id_lock);
+	return wm_adsp_state_poll_boot_id_str;
+}
+
+/* R4.12-P5: I2C address / SPK number from the device name
+ * (I2C children are 2-0040..2-0043).  DT mapping source:
+ * kona_lenovo_p11_pro_plus.dts cs35l41@40..43 with irq names
+ * cs35l41_1..4_irq and labels cs35l41_1..4, i.e.
+ * 0x40->SPK1, 0x41->SPK2, 0x42->SPK3, 0x43->SPK4. */
+static unsigned int wm_adsp_state_poll_i2c_addr(struct wm_adsp *dsp)
+{
+	const char *name = dsp->dev ? dev_name(dsp->dev) : NULL;
+	const char *dash;
+	unsigned int addr = 0;
+
+	if (!name)
+		return 0;
+	dash = strrchr(name, '-');
+	if (dash && !kstrtouint(dash + 1, 16, &addr))
+		return addr;
+	return 0;
+}
+
+static int wm_adsp_state_poll_spk_number(struct wm_adsp *dsp)
+{
+	unsigned int addr = wm_adsp_state_poll_i2c_addr(dsp);
+	const char *name = dsp->dev ? dev_name(dsp->dev) : NULL;
+	size_t len;
+	char tail;
+
+	if (addr >= 0x40 && addr <= 0x43)
+		return (int)(addr - 0x40 + 1);
+	if (name) {
+		len = strlen(name);
+		if (len) {
+			tail = name[len - 1];
+			if (tail >= '0' && tail <= '3')
+				return (int)(tail - '0') + 1;
+		}
+	}
+	return 0;
+}
+
+static const char *wm_adsp_state_poll_dev_name(struct wm_adsp *dsp)
+{
+	return dsp->dev ? dev_name(dsp->dev) : "-";
 }
 
 /* R4.10-P1: RESUME-relative worker offsets (ms).  Count must
@@ -2905,9 +3023,12 @@ static void wm_adsp_state_poll_runtime_reset(struct wm_adsp *dsp)
 {
 	const char *name = dsp->dev ? dev_name(dsp->dev) : NULL;
 	size_t len = name ? strlen(name) : 0;
+	unsigned int addr = wm_adsp_state_poll_i2c_addr(dsp);
 	unsigned int slot = 0;
 
-	if (len && name[len - 1] >= '0' && name[len - 1] <= '9')
+	if (addr >= 0x40 && addr <= 0x43)
+		slot = addr - 0x40;
+	else if (len && name[len - 1] >= '0' && name[len - 1] <= '9')
 		slot = (unsigned int)(name[len - 1] - '0') & 3;
 
 	memset(dsp->state_poll_runtime, 0, sizeof(dsp->state_poll_runtime));
@@ -2924,6 +3045,12 @@ static void wm_adsp_state_poll_runtime_reset(struct wm_adsp *dsp)
 	dsp->state_poll_error_post_count = 0;
 	dsp->state_poll_prev_state = 0;
 	dsp->state_poll_prev_state_valid = false;
+	/* R4.12-P5: fresh early-error arming; core_en_seq is
+	 * deliberately not reset here (see wm_adsp.h). */
+	dsp->state_poll_error_is_early = false;
+	dsp->state_poll_error_early_idx = 0;
+	strscpy(dsp->state_poll_early_exit, "none",
+		sizeof(dsp->state_poll_early_exit));
 }
 
 static int wm_adsp_state_poll_runtime_step_ms(struct wm_adsp *dsp)
@@ -3179,6 +3306,13 @@ void wm_adsp_state_poll_begin(struct wm_adsp *dsp, unsigned int cycle)
 	dsp->state_poll_start_ts = ktime_get();
 	dsp->state_poll_summary_done = false;
 	dsp->state_poll_early = true;
+	/* R4.12-P5: no CORE_EN yet this cycle; wm_halo_event()
+	 * fills this from the module-static counter at the
+	 * HALO_CORE_EN write below in the load path. */
+	dsp->state_poll_core_en_seq = 0;
+	/* R4.12-P5: warm the boot_id cache here (sleepable DAPM
+	 * context) so header prints never need a first read. */
+	(void)wm_adsp_state_poll_get_boot_id();
 	/* R4.11-P4: fresh runtime ring for this cycle too. */
 	wm_adsp_state_poll_runtime_reset(dsp);
 }
@@ -3254,7 +3388,12 @@ wm_adsp_state_poll_runtime_at(struct wm_adsp *dsp,
  * file, so other amps are correlated by timestamp in the log
  * (every amp emits its own CSPLSNAP/CSPLRT lines).  Prints at
  * most PRE pre-error ring entries, the error entry, and the
- * post-error entries collected so far (<= POST). */
+ * post-error entries collected so far (<= POST).
+ * R4.12-P5: an error first seen in the early window
+ * (error_is_early) uses the same block shape with the early
+ * samples as pre/error entries (seq in the printed lines is
+ * the early sample index) and the runtime ring entries taken
+ * after the transition as post entries. */
 static void wm_adsp_state_poll_print_snapshot(struct wm_adsp *dsp,
 					      const char *reason,
 					      ktime_t change_base)
@@ -3262,6 +3401,7 @@ static void wm_adsp_state_poll_print_snapshot(struct wm_adsp *dsp,
 	unsigned long long oldest, err_seq, seq, pre_start, post_end;
 	unsigned int valid, pre_count = 0, post_count = 0;
 	bool error_found = false;
+	bool is_early = dsp->state_poll_error_is_early;
 	struct wm_adsp_state_poll_sample *s;
 
 	if (dsp->state_poll_snapshot_done || !dsp->state_poll_error_pending)
@@ -3270,39 +3410,101 @@ static void wm_adsp_state_poll_print_snapshot(struct wm_adsp *dsp,
 	dsp->state_poll_error_pending = false;
 
 	valid = wm_adsp_state_poll_runtime_valid(dsp);
-	if (!valid)
+	/* Runtime-armed errors always have at least the error
+	 * ring entry; early-armed errors may legitimately have
+	 * zero runtime samples yet (cancel path). */
+	if (!valid && !is_early)
 		return;
 	oldest = dsp->state_poll_runtime_total - valid;
 	err_seq = dsp->state_poll_error_seq;
-	error_found = err_seq >= oldest &&
-		err_seq < dsp->state_poll_runtime_total;
 
-	if (error_found) {
-		pre_start = err_seq >
+	if (is_early) {
+		unsigned int idx = dsp->state_poll_error_early_idx;
+		struct wm_adsp_state_poll_sample *es = NULL;
+
+		if (idx < dsp->state_poll_nsamples)
+			es = &dsp->state_poll_samples[idx];
+		error_found = es && !es->state_ret && es->state == 1;
+		pre_start = idx >
 			WM_ADSP_STATE_POLL_SNAPSHOT_PRE_SAMPLES ?
-			err_seq - WM_ADSP_STATE_POLL_SNAPSHOT_PRE_SAMPLES : 0;
-		if (pre_start < oldest)
-			pre_start = oldest;
-		pre_count = (unsigned int)(err_seq - pre_start);
-		post_end = err_seq + 1 + dsp->state_poll_error_post_count;
-		if (post_end > dsp->state_poll_runtime_total)
-			post_end = dsp->state_poll_runtime_total;
-		if (post_end > err_seq + 1)
-			post_count = (unsigned int)(post_end - err_seq - 1);
+			idx - WM_ADSP_STATE_POLL_SNAPSHOT_PRE_SAMPLES : 0;
+		post_end = 0;
+		if (error_found) {
+			pre_count = idx - (unsigned int)pre_start;
+			post_end = dsp->state_poll_error_post_count;
+			if (post_end > dsp->state_poll_runtime_total)
+				post_end = dsp->state_poll_runtime_total;
+			post_count = (unsigned int)post_end;
+		}
 	} else {
-		pre_start = oldest;
-		post_end = oldest;
+		error_found = err_seq >= oldest &&
+			err_seq < dsp->state_poll_runtime_total;
+		if (error_found) {
+			pre_start = err_seq >
+				WM_ADSP_STATE_POLL_SNAPSHOT_PRE_SAMPLES ?
+				err_seq -
+				WM_ADSP_STATE_POLL_SNAPSHOT_PRE_SAMPLES : 0;
+			if (pre_start < oldest)
+				pre_start = oldest;
+			pre_count = (unsigned int)(err_seq - pre_start);
+			post_end = err_seq + 1 +
+				dsp->state_poll_error_post_count;
+			if (post_end > dsp->state_poll_runtime_total)
+				post_end = dsp->state_poll_runtime_total;
+			if (post_end > err_seq + 1)
+				post_count =
+					(unsigned int)(post_end - err_seq - 1);
+		} else {
+			pre_start = oldest;
+			post_end = oldest;
+		}
 	}
 
 	adsp_info(dsp,
-	  "CSPLSNAP reason=%s cycle=%u fw=%d error_seq=%llu error_found=%d pre_count=%u post_count=%u runtime_total=%llu running=%d booted=%d extclk_freq=%d cross_amp=own_only\n",
+	  "CSPLSNAP reason=%s cycle=%u fw=%d error_seq=%llu error_found=%d pre_count=%u post_count=%u runtime_total=%llu running=%d booted=%d extclk_freq=%d cross_amp=own_only boot_id=%s dev_name=%s i2c_addr=0x%x spk=%d core_en_seq=%llu runtime_poll=%d early_exit=%s error_source=%s error_early_idx=%d\n",
 	  reason, dsp->state_poll_cycle, dsp->fw, err_seq,
 	  error_found ? 1 : 0, pre_count, post_count,
 	  dsp->state_poll_runtime_total, dsp->running, dsp->booted,
-	  dsp->state_poll_extclk_freq);
+	  dsp->state_poll_extclk_freq,
+	  wm_adsp_state_poll_get_boot_id(),
+	  wm_adsp_state_poll_dev_name(dsp),
+	  wm_adsp_state_poll_i2c_addr(dsp),
+	  wm_adsp_state_poll_spk_number(dsp),
+	  dsp->state_poll_core_en_seq,
+	  dsp->state_poll_runtime_poll ? 1 : 0,
+	  dsp->state_poll_early_exit[0] ? dsp->state_poll_early_exit :
+	  "none",
+	  is_early ? "early" : "runtime",
+	  is_early ? (int)dsp->state_poll_error_early_idx : -1);
 
 	if (!error_found)
 		return;
+	if (is_early) {
+		unsigned int idx = dsp->state_poll_error_early_idx;
+
+		for (seq = pre_start; seq < idx; seq++) {
+			struct wm_adsp_state_poll_sample tmp =
+				dsp->state_poll_samples[seq];
+
+			tmp.seq = seq;
+			wm_adsp_state_poll_print_runtime_sample(dsp,
+				"CSPLSNAP", "pre", &tmp, change_base);
+		}
+		{
+			struct wm_adsp_state_poll_sample tmp =
+				dsp->state_poll_samples[idx];
+
+			tmp.seq = idx;
+			wm_adsp_state_poll_print_runtime_sample(dsp,
+				"CSPLSNAP", "error", &tmp, change_base);
+		}
+		for (seq = 0; seq < post_end; seq++) {
+			s = wm_adsp_state_poll_runtime_at(dsp, seq);
+			wm_adsp_state_poll_print_runtime_sample(dsp,
+				"CSPLSNAP", "post", s, change_base);
+		}
+		return;
+	}
 	for (seq = pre_start; seq < err_seq; seq++) {
 		s = wm_adsp_state_poll_runtime_at(dsp, seq);
 		wm_adsp_state_poll_print_runtime_sample(dsp, "CSPLSNAP",
@@ -3354,13 +3556,21 @@ static void wm_adsp_state_poll_print_runtime_summary(struct wm_adsp *dsp,
 	}
 
 	adsp_info(dsp,
-	  "CSPLRT reason=%s cycle=%u fw=%d runtime_samples=%llu ring_valid=%u skipped=%llu err_samples=%u snapshot_done=%d phase=%u running=%d booted=%d extclk_freq=%d first_rel_resume_ms=%lld last_rel_resume_ms=%lld\n",
+	  "CSPLRT reason=%s cycle=%u fw=%d runtime_samples=%llu ring_valid=%u skipped=%llu err_samples=%u snapshot_done=%d phase=%u running=%d booted=%d extclk_freq=%d first_rel_resume_ms=%lld last_rel_resume_ms=%lld boot_id=%s dev_name=%s i2c_addr=0x%x spk=%d core_en_seq=%llu runtime_poll=%d early_exit=%s\n",
 	  reason, dsp->state_poll_cycle, dsp->fw,
 	  dsp->state_poll_runtime_total, valid,
 	  dsp->state_poll_runtime_skipped, err_samples,
 	  dsp->state_poll_snapshot_done ? 1 : 0,
 	  dsp->state_poll_runtime_phase, dsp->running, dsp->booted,
-	  dsp->state_poll_extclk_freq, first_ms, last_ms);
+	  dsp->state_poll_extclk_freq, first_ms, last_ms,
+	  wm_adsp_state_poll_get_boot_id(),
+	  wm_adsp_state_poll_dev_name(dsp),
+	  wm_adsp_state_poll_i2c_addr(dsp),
+	  wm_adsp_state_poll_spk_number(dsp),
+	  dsp->state_poll_core_en_seq,
+	  dsp->state_poll_runtime_poll ? 1 : 0,
+	  dsp->state_poll_early_exit[0] ? dsp->state_poll_early_exit :
+	  "none");
 
 	if (!print_samples || !valid)
 		return;
@@ -3451,6 +3661,7 @@ static void wm_adsp_state_poll_runtime_work(struct wm_adsp *dsp)
 		    !dsp->state_poll_snapshot_done &&
 		    !dsp->state_poll_error_pending) {
 			dsp->state_poll_error_pending = true;
+			dsp->state_poll_error_is_early = false;
 			dsp->state_poll_error_seq = s->seq;
 			dsp->state_poll_error_post_count = 0;
 		}
@@ -3458,9 +3669,13 @@ static void wm_adsp_state_poll_runtime_work(struct wm_adsp *dsp)
 		dsp->state_poll_prev_state_valid = true;
 	}
 	/* Count every taken post-error sample (even a failed
-	 * read) so the snapshot's seq arithmetic stays exact. */
+	 * read) so the snapshot's seq arithmetic stays exact.
+	 * An early-armed error (R4.12-P5) has no runtime error_seq,
+	 * so every runtime sample taken after the transition is a
+	 * post sample. */
 	if (dsp->state_poll_error_pending &&
-	    s->seq > dsp->state_poll_error_seq)
+	    (dsp->state_poll_error_is_early ||
+	     s->seq > dsp->state_poll_error_seq))
 		dsp->state_poll_error_post_count++;
 
 	/* Cancelled concurrently: the cancel path flushes. */
@@ -3489,6 +3704,114 @@ static void wm_adsp_state_poll_runtime_work(struct wm_adsp *dsp)
 			      msecs_to_jiffies((unsigned int)delay_ms));
 }
 
+/* R4.12-P5: runtime phase is active iff both switches are on
+ * (state_poll gates the whole diagnostic, runtime_poll gates
+ * only the post-early continuation). */
+static bool wm_adsp_state_poll_runtime_enabled(struct wm_adsp *dsp)
+{
+	return dsp->state_poll && dsp->state_poll_runtime_poll;
+}
+
+/* R4.12-P5: scan the cached early samples for the first valid
+ * 0->1 CSPL_STATE transition and arm the snapshot path with
+ * that sample as the error entry (pre = preceding early
+ * samples).  A flip first seen by the last early sample is
+ * found here as well.  Returns true when armed by this scan. */
+static bool wm_adsp_state_poll_scan_early_flip(struct wm_adsp *dsp)
+{
+	unsigned int i;
+	int prev = 0;
+	bool prev_valid = false;
+
+	if (dsp->state_poll_snapshot_done || dsp->state_poll_error_pending)
+		return false;
+	for (i = 0; i < dsp->state_poll_nsamples; i++) {
+		struct wm_adsp_state_poll_sample *s =
+			&dsp->state_poll_samples[i];
+
+		if (s->state_ret)
+			continue;
+		if (prev_valid && prev == 0 && s->state == 1) {
+			dsp->state_poll_error_pending = true;
+			dsp->state_poll_error_is_early = true;
+			dsp->state_poll_error_early_idx = i;
+			dsp->state_poll_error_seq = 0;
+			dsp->state_poll_error_post_count = 0;
+			return true;
+		}
+		prev = s->state;
+		prev_valid = true;
+	}
+	return false;
+}
+
+/* R4.12-P5: seed prev_state from the last valid early sample
+ * so a flip straddling the phase boundary is still detected
+ * as 0->1 by the first runtime sample. */
+static void wm_adsp_state_poll_seed_prev_from_early(struct wm_adsp *dsp)
+{
+	unsigned int i;
+
+	dsp->state_poll_prev_state_valid = false;
+	for (i = dsp->state_poll_nsamples; i > 0; i--) {
+		struct wm_adsp_state_poll_sample *p =
+			&dsp->state_poll_samples[i - 1];
+
+		if (!p->state_ret) {
+			dsp->state_poll_prev_state = p->state;
+			dsp->state_poll_prev_state_valid = true;
+			break;
+		}
+	}
+}
+
+/* R4.12-P5: shared early->runtime transition for every early
+ * exit (last offset, 250ms safety bound, buffer_full, already
+ * complete).  Prints the existing early summary with the
+ * caller's reason at the existing point, then -- only when
+ * the runtime poll is enabled and the anchor is valid --
+ * arms an early flip if present, seeds prev_state, and keeps
+ * the same worker running in the runtime ring.  With the
+ * runtime poll off this is exactly the pre-R4.11 stop.  True
+ * runaway remains a hard stop: invalid anchor (here) and
+ * cancel (in wm_adsp_state_poll_cancel). */
+static bool wm_adsp_state_poll_enter_runtime(struct wm_adsp *dsp,
+					     const char *summary_reason,
+					     const char *exit_detail)
+{
+	ktime_t anchor, sched;
+	long long delay_ms;
+
+	wm_adsp_state_poll_print_summary(dsp, summary_reason);
+	if (!dsp->state_poll_active)
+		return false;
+	if (!wm_adsp_state_poll_runtime_enabled(dsp) ||
+	    dsp->state_poll_runtime_started) {
+		dsp->state_poll_active = false;
+		return false;
+	}
+	anchor = wm_adsp_state_poll_resume_anchor(dsp);
+	if (wm_adsp_state_poll_ts_unset(anchor)) {
+		dsp->state_poll_active = false;
+		return false;
+	}
+	strscpy(dsp->state_poll_early_exit, exit_detail,
+		sizeof(dsp->state_poll_early_exit));
+	(void)wm_adsp_state_poll_scan_early_flip(dsp);
+	wm_adsp_state_poll_seed_prev_from_early(dsp);
+	dsp->state_poll_runtime_started = true;
+	dsp->state_poll_runtime_phase = 1;
+	dsp->state_poll_runtime_next_ms =
+		WM_ADSP_STATE_POLL_RUNTIME_PHASE1_START_MS;
+	sched = wm_adsp_state_poll_runtime_sched(dsp, anchor);
+	delay_ms = wm_adsp_state_poll_rel_ms(sched, ktime_get());
+	if (delay_ms < 0)
+		delay_ms = 0;
+	schedule_delayed_work(&dsp->state_poll_work,
+		msecs_to_jiffies((unsigned int)delay_ms));
+	return true;
+}
+
 static void wm_adsp_state_poll_work(struct work_struct *work)
 {
 	struct delayed_work *dwork = to_delayed_work(work);
@@ -3497,7 +3820,6 @@ static void wm_adsp_state_poll_work(struct work_struct *work)
 	ktime_t anchor, sched, now, next_sched;
 	char name[24];
 	long long delay_ms;
-	unsigned int i;
 	bool buffer_full;
 
 	if (!dsp->state_poll_active)
@@ -3513,10 +3835,18 @@ static void wm_adsp_state_poll_work(struct work_struct *work)
 	}
 
 	anchor = wm_adsp_state_poll_resume_anchor(dsp);
+	if (wm_adsp_state_poll_ts_unset(anchor)) {
+		/* True runaway (no RESUME/start anchor): hard stop. */
+		dsp->state_poll_active = false;
+		wm_adsp_state_poll_print_summary(dsp, "invalid_anchor");
+		return;
+	}
 	if (dsp->state_poll_next_offset >=
 	    WM_ADSP_STATE_POLL_NRESUME_OFFSETS) {
-		dsp->state_poll_active = false;
-		wm_adsp_state_poll_print_summary(dsp, "window_end");
+		/* Defensive: normally handled at the last taken
+		 * offset below. */
+		wm_adsp_state_poll_enter_runtime(dsp, "window_end",
+						 "already_complete");
 		return;
 	}
 
@@ -3532,11 +3862,16 @@ static void wm_adsp_state_poll_work(struct work_struct *work)
 		return;
 	}
 	/* Safety bound: never let a stalled worker stretch the
-	 * cycle far past the last offset. */
+	 * early cycle far past the last offset.  R4.12-P5: when
+	 * the runtime poll is on, hand over to the runtime phase
+	 * (same window_end summary) instead of stopping -- a late
+	 * wake previously left slipped amps with no runtime
+	 * record at all.  With the runtime poll off the helper
+	 * prints the same summary and stops as before. */
 	if (wm_adsp_state_poll_rel_ms(now, anchor) >
 	    WM_ADSP_STATE_POLL_WINDOW_MS) {
-		dsp->state_poll_active = false;
-		wm_adsp_state_poll_print_summary(dsp, "window_end");
+		wm_adsp_state_poll_enter_runtime(dsp, "window_end",
+						 "safety_bound");
 		return;
 	}
 
@@ -3555,8 +3890,8 @@ static void wm_adsp_state_poll_work(struct work_struct *work)
 	buffer_full = dsp->state_poll_nsamples >=
 		      WM_ADSP_STATE_POLL_MAX_SAMPLES;
 	if (buffer_full) {
-		dsp->state_poll_active = false;
-		wm_adsp_state_poll_print_summary(dsp, "buffer_full");
+		wm_adsp_state_poll_enter_runtime(dsp, "buffer_full",
+						 "buffer_full");
 		return;
 	}
 	if (dsp->state_poll_next_offset >=
@@ -3564,30 +3899,9 @@ static void wm_adsp_state_poll_work(struct work_struct *work)
 		/* Last early offset taken: print the existing
 		 * summary at exactly the existing point, then
 		 * continue into the runtime ring instead of
-		 * stopping.  Seed prev_state from the last valid
-		 * early sample so a flip straddling the phase
-		 * boundary is still detected as 0->1. */
-		wm_adsp_state_poll_print_summary(dsp, "window_end");
-		dsp->state_poll_runtime_started = true;
-		dsp->state_poll_runtime_phase = 1;
-		dsp->state_poll_runtime_next_ms =
-			WM_ADSP_STATE_POLL_RUNTIME_PHASE1_START_MS;
-		for (i = dsp->state_poll_nsamples; i > 0; i--) {
-			struct wm_adsp_state_poll_sample *p =
-				&dsp->state_poll_samples[i - 1];
-
-			if (!p->state_ret) {
-				dsp->state_poll_prev_state = p->state;
-				dsp->state_poll_prev_state_valid = true;
-				break;
-			}
-		}
-		sched = wm_adsp_state_poll_runtime_sched(dsp, anchor);
-		delay_ms = wm_adsp_state_poll_rel_ms(sched, ktime_get());
-		if (delay_ms < 0)
-			delay_ms = 0;
-		schedule_delayed_work(&dsp->state_poll_work,
-			msecs_to_jiffies((unsigned int)delay_ms));
+		 * stopping (unless the runtime poll is off). */
+		wm_adsp_state_poll_enter_runtime(dsp, "window_end",
+						 "last_offset");
 		return;
 	}
 
@@ -3666,6 +3980,19 @@ void wm_adsp_state_poll_cancel(struct wm_adsp *dsp)
 	if (was_active && dsp->state_poll_nsamples &&
 	    !dsp->state_poll_summary_done) {
 		wm_adsp_state_poll_print_summary(dsp, "cancelled");
+		/* R4.12-P5: a flip already seen by the taken early
+		 * samples still gets its snapshot (pre = early
+		 * samples, post = none yet) when the runtime poll
+		 * is on; with it off, cancel prints the early
+		 * summary only, as before.  Cancel remains a hard
+		 * stop: no runtime transition is started here. */
+		if (wm_adsp_state_poll_runtime_enabled(dsp) &&
+		    wm_adsp_state_poll_scan_early_flip(dsp)) {
+			strscpy(dsp->state_poll_early_exit, "cancelled",
+				sizeof(dsp->state_poll_early_exit));
+			wm_adsp_state_poll_print_snapshot(dsp, "cancelled",
+				wm_adsp_state_poll_resume_anchor(dsp));
+		}
 	} else if (dsp->state_poll_runtime_started &&
 		   !dsp->state_poll_runtime_done) {
 		/* R4.11-P4: flush a pending first-ERROR snapshot
@@ -5364,6 +5691,17 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		if (ret != 0)
 			goto err;
 
+		/* R4.12-P5: CORE_EN sequence rank (1-based across
+		 * all amps/cycles this boot).  The counter lives
+		 * here because this write is the CORE_EN point and
+		 * wm_adsp is a separate module from cs35l41.c; the
+		 * rank is carried to the CSPLRT/CSPLSNAP headers via
+		 * the dsp field.  Unconditional (also advances while
+		 * state_poll is off) so ranks stay comparable. */
+		dsp->state_poll_core_en_seq =
+			(unsigned long long)atomic_inc_return(
+				&wm_adsp_state_poll_core_en_counter);
+
 		if (dsp->state_poll) {
 			dsp->state_poll_core_en_ts = ktime_get();
 			adsp_info(dsp, "CSPLPOLL core_en_ts_ms=%lld\n",
@@ -5950,6 +6288,11 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * from cs35l41_dsp_load_ev on every RESUME when this is set.
 	 * It can still be cleared at runtime via DSP Debug State Poll. */
 	dsp->state_poll = true;
+	/* R4.12-P5: runtime_poll defaults ON (runtime follows
+	 * state_poll until explicitly cleared via DSP Debug
+	 * Runtime Poll; clearing it leaves the early window
+	 * byte-identical and stops at window end). */
+	dsp->state_poll_runtime_poll = true;
 	/* R4.7: dc_fix defaults off (R4.6 DC branch kept); HAL may set
 	 * this via the DSP Debug Dc Fix control. */
 	dsp->dc_fix = false;
@@ -5980,6 +6323,10 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	dsp->mute_gate = true;
 	dsp->mute_gate_blocked = false;
 	dsp->mute_gate_release_logged = false;
+	/* R4.12-P5: warm the cached boot_id at probe (sleepable);
+	 * a failure here (procfs not mounted yet) is retried at
+	 * state_poll_begin/first header print and never fails init. */
+	(void)wm_adsp_state_poll_get_boot_id();
 	INIT_DELAYED_WORK(&dsp->state_poll_work, wm_adsp_state_poll_work);
 	dsp->state_poll_work_init = true;
 	return 0;

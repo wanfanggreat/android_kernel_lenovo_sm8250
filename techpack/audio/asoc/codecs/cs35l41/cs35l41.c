@@ -1436,6 +1436,42 @@ static int cs35l41_dsp_state_poll_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/* R4.12-P5: runtime-phase gate only.  0 = early window only
+ * (stops at window end as pre-R4.11); 1 (default) = runtime
+ * active iff state_poll==1 && runtime_poll==1.  Never touches
+ * the early window or the cancel pairing in dsp_load_ev. */
+static int cs35l41_dsp_runtime_poll_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] =
+		cs35l41->dsp.state_poll_runtime_poll ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_runtime_poll_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.state_poll_runtime_poll = v;
+	dev_info(cs35l41->dev,
+		"DSP debug runtime_poll=%ld (applies next DSP power-up; early window unchanged)\n",
+		v);
+	return 0;
+}
+
 static int cs35l41_dsp_dc_fix_get(struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
 {
@@ -3116,6 +3152,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug State Poll", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_state_poll_get,
 				cs35l41_dsp_state_poll_put),
+			SOC_SINGLE_EXT("DSP Debug Runtime Poll", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_runtime_poll_get,
+				cs35l41_dsp_runtime_poll_put),
 			SOC_SINGLE_EXT("DSP Debug Dc Fix", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_dc_fix_get,
 				cs35l41_dsp_dc_fix_put),

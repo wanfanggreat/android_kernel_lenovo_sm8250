@@ -235,6 +235,12 @@ struct wm_adsp {
 	 * post-RESUME state poll described above (auto-capture on
 	 * the first boot with no userspace push); 0 = poll off. */
 	bool state_poll;
+	/* R4.12-P5 diagnostics switch, default ON: 1 = enter the
+	 * runtime phase after the early window (runtime active iff
+	 * state_poll == 1 && this == 1, i.e. "DSP Debug Runtime
+	 * Poll"); 0 = early window only, exactly as pre-R4.11.
+	 * Enables A/B diagnosis of runtime-sampler interference. */
+	bool state_poll_runtime_poll;
 	/* R4.7 alignment switch: 1 = skip the legacy IRQ DC branch
 	 * actions for IRQ1_STATUS2 bit21 in cs35l41_irq (no
 	 * IRQ1_MASK2 write, no bit21 clear, no "DC current detected"
@@ -323,6 +329,22 @@ struct wm_adsp {
 	unsigned int state_poll_error_post_count;
 	int state_poll_prev_state;
 	bool state_poll_prev_state_valid;
+	/* R4.12-P5: CORE_EN sequence rank for this cycle (module-
+	 * static counter in wm_adsp.c incremented at the HALO_CORE_EN
+	 * write in wm_halo_event(); 0 = no CORE_EN this cycle, e.g.
+	 * a warm retained cycle).  Reset by state_poll_begin(), which
+	 * runs before wm_halo_event() in the load path. */
+	unsigned long long state_poll_core_en_seq;
+	/* R4.12-P5: first ERROR was detected in the early window
+	 * (state_poll_error_early_idx indexes state_poll_samples[]);
+	 * the snapshot then prints early pre/error entries plus any
+	 * runtime post entries collected after the transition. */
+	bool state_poll_error_is_early;
+	unsigned int state_poll_error_early_idx;
+	/* R4.12-P5: how the early window handed over to runtime
+	 * (last_offset / safety_bound / buffer_full / none), printed
+	 * in the CSPLRT/CSPLSNAP headers. */
+	char state_poll_early_exit[24];
 	struct wm_adsp_state_poll_sample
 		state_poll_runtime[WM_ADSP_STATE_POLL_RUNTIME_RING_SIZE];
 	int block_bypass;
