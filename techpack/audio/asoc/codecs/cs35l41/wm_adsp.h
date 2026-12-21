@@ -215,6 +215,11 @@ struct wm_adsp {
 	 * read-only "DSP Debug Pll Force Build" kcontrol exports
 	 * the build value. */
 	bool pll_force;
+	/* R4.10 P4: true once "DSP Debug Pll Force" has been
+	 * pushed; effective force = pll_force if pushed, else
+	 * the build default above.  See cs35l41_pll_force_apply()
+	 * in cs35l41.c. */
+	bool pll_force_pushed;
 	/* R4.7 diagnostics switch, R4.9 default ON: 1 = enable the
 	 * VIRT2 payload read at ACK in cs35l41_set_csplmboxcmd, the
 	 * async first-bit21 VIRT2 observation and the extra HALO

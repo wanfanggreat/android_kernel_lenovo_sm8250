@@ -5438,6 +5438,8 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * bit16 write is build-gated in cs35l41_set_pdata(). */
 	dsp->pll_force =
 		IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT);
+	/* R4.10 P4: no runtime override pushed yet. */
+	dsp->pll_force_pushed = false;
 	/* R4.9: virt2_read defaults ON (first-boot auto-capture, no
 	 * userspace push needed); it can still be cleared at runtime
 	 * via the DSP Debug Virt2 Read control. */

@@ -111,6 +111,67 @@ static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41);
 static bool cs35l41_mute_gate_blocking(struct cs35l41_private *cs35l41);
 static void cs35l41_mute_gate_force_muted(struct cs35l41_private *cs35l41);
 
+/* R4.10 P4 PLL_FORCE_EN guarantee.  Effective force = runtime
+ * kcontrol override when one has been pushed (DSP Debug Pll
+ * Force put sets dsp.pll_force_pushed), otherwise the build
+ * default CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT.  Every
+ * site that can affect PLL_CLK_CTRL bit16 funnels through
+ * cs35l41_pll_force_apply(), which masks bit16 to the
+ * effective value (read-modify-write, other bits preserved)
+ * in both hardware and regcache.  With effective 0 no site
+ * ever sets bit16 (probe/set_pdata, set_sysclk, hw_params,
+ * restore and the amp-reset regcache_sync replay all apply
+ * or scrub to 0); with effective 1 the writes are identical
+ * to the R4.9 baseline (update_bits set).  Stock/K81/Pixel/
+ * upstream never write bit16 (stock final PLL_CLK_CTRL
+ * 0x370 vs R4.9 0x10370 at 1.536 MHz/48 kHz). */
+static bool cs35l41_pll_force_effective(struct cs35l41_private *cs35l41)
+{
+	if (cs35l41->dsp.pll_force_pushed)
+		return cs35l41->dsp.pll_force;
+	return IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT);
+}
+
+static const char *cs35l41_pll_force_source(struct cs35l41_private *cs35l41)
+{
+	return cs35l41->dsp.pll_force_pushed ? "runtime" : "build";
+}
+
+static int cs35l41_pll_force_apply(struct cs35l41_private *cs35l41)
+{
+	bool eff = cs35l41_pll_force_effective(cs35l41);
+
+	return regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
+				  CS35L41_PLL_FORCE_EN_MASK,
+				  eff ? CS35L41_PLL_FORCE_EN_MASK : 0);
+}
+
+/* DSPINITDIAG-gated hardware readback (the same virt2_read gate
+ * as every other DSPINITDIAG line): bypasses the regcache
+ * (PLL_CLK_CTRL is non-volatile), so bit16 shown is the chip
+ * state, not the cache.  Read-only; no ordering change. */
+static void cs35l41_pll_diag_log(struct cs35l41_private *cs35l41,
+				 const char *where)
+{
+	unsigned int pll = 0;
+	int ret;
+
+	if (!cs35l41->dsp.virt2_read)
+		return;
+	regcache_cache_bypass(cs35l41->regmap, true);
+	ret = regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL, &pll);
+	regcache_cache_bypass(cs35l41->regmap, false);
+	dev_info(cs35l41->dev,
+		 "DSPINITDIAG pll where=%s PLL_CLK_CTRL=0x%x(%d) bit16=%d effective=%d source=%s build=%d runtime=%d pushed=%d\n",
+		 where, pll, ret,
+		 (pll & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0,
+		 cs35l41_pll_force_effective(cs35l41) ? 1 : 0,
+		 cs35l41_pll_force_source(cs35l41),
+		 IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT) ? 1 : 0,
+		 cs35l41->dsp.pll_force ? 1 : 0,
+		 cs35l41->dsp.pll_force_pushed ? 1 : 0);
+}
+
 static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 				struct snd_kcontrol *kcontrol, int event)
 {
@@ -447,6 +508,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		cs35l41->dsp_power_cycle++;
+		cs35l41_pll_diag_log(cs35l41, "pre_core_en");
 		/* R4.6 state_poll: fresh timestamp set for this cycle so a
 		 * retained (non-cold) cycle cannot inherit a stale
 		 * CORE_EN time from a previous cold start. */
@@ -606,6 +668,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			 * sample timestamps its end. */
 			wm_adsp_state_poll_capture(&cs35l41->dsp,
 						   "pre_resume");
+			cs35l41_pll_diag_log(cs35l41, "pre_resume");
 			/* R4.10-P3 startup_mode */
 			if (cold_start &&
 			    cs35l41->dsp_startup_mode == 1 &&
@@ -1415,13 +1478,25 @@ static int cs35l41_dsp_pll_force_put(struct snd_kcontrol *kcontrol,
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(component);
 	long v = ucontrol->value.integer.value[0];
+	int ret;
 
 	if (v != 0 && v != 1)
 		return -EINVAL;
 	cs35l41->dsp.pll_force = v;
+	cs35l41->dsp.pll_force_pushed = true;
+	/* Apply immediately (not only at the next set_sysclk):
+	 * machine-init set_sysclk already ran at bind and its
+	 * extclk_freq!=0 early-return makes hw_params a no-op in
+	 * cycle 1, and the HAL-init preload RESUME runs before
+	 * any hw_params at all.  Immediate apply (cache+HW via
+	 * the helper; cache-only while hibernating, re-applied
+	 * by restore on wake) makes the pushed value effective
+	 * before the first stream/preload.  Push while idle. */
+	ret = cs35l41_pll_force_apply(cs35l41);
 	dev_info(cs35l41->dev,
-		"DSP debug pll_force=%ld (applies next set_sysclk/hw_params)\n", v);
-	return 0;
+		"DSP debug pll_force=%ld source=runtime applied=%d (immediate + every PLL programming site)\n",
+		v, ret);
+	return ret;
 }
 
 /* R4.8: read-only build-variant export.  Returns the
@@ -1837,6 +1912,15 @@ static int cs35l41_amp_reset_member_restore(
 		cs35l41_mute_gate_force_muted(cs35l41);
 		regcache_cache_only(cs35l41->regmap, false);
 	}
+	/* R4.10 P4: scrub the cached PLL_CLK_CTRL bit16 to the
+	 * effective value (cache-only window, like the mute scrub
+	 * above) so the regcache_sync() replay below can never
+	 * resurrect 0x10370 after a reset pulse when effective
+	 * force is 0.  cs35l41_restore()/set_pdata re-applies the
+	 * same mask to hardware right after the sync. */
+	regcache_cache_only(cs35l41->regmap, true);
+	cs35l41_pll_force_apply(cs35l41);
+	regcache_cache_only(cs35l41->regmap, false);
 	regcache_sync(cs35l41->regmap);
 	regmap_update_bits(cs35l41->regmap, CS35L41_DSP_CLK_CTRL,
 			   0x3, 0x2);
@@ -3507,6 +3591,9 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
 					CS35L41_GLOBAL_EN_MASK,
 					1 << CS35L41_GLOBAL_EN_SHIFT);
+		/* R4.10 P4 readback only: GLOBAL_EN write/order above
+		 * and below unchanged. */
+		cs35l41_pll_diag_log(cs35l41, "post_global_en");
 		/* R4.8 mute gate: with the gate closed on the DSP
 		 * path, POST_PMU must not clear AMP_OUT_MUTE (stock
 		 * order) -- hold both hardware mute fields instead.
@@ -3969,6 +4056,14 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 	cs35l41_component_set_sysclk(dai->component, 0, 0, sysclk, 0);
 	regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL, &val);
 	dev_info(cs35l41->dev, "%s: After 0x2c04 <= 0x%x\n", __func__, val);
+	/* R4.10 P4: guarantee bit16==effective even when
+	 * set_sysclk early-returned (extclk_freq cached from
+	 * bind; cycle>=2 re-programs).  No bus write when the
+	 * cached value already matches.  Skipped on the
+	 * hibernate-STANDBY early return above (part asleep;
+	 * restore applies on wake). */
+	cs35l41_pll_force_apply(cs35l41);
+	cs35l41_pll_diag_log(cs35l41, "hw_params");
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
@@ -4134,22 +4229,17 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 	regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 			   CS35L41_PLL_CLK_EN_MASK,
 			   1 << CS35L41_PLL_CLK_EN_SHIFT);
-	/* R4.7/R4.8 pll_force: PLL_FORCE_EN (bit16) is included in
-	 * the set_sysclk PLL_CLK_CTRL programming only when the
-	 * kcontrol value is on.  The kcontrol initial value comes
-	 * from the build config in wm_halo_init() (R4.8), so
-	 * pre-push set_sysclk follows the build variant; after an
-	 * explicit push the kcontrol governs these writes (a push
-	 * differing from the build default therefore only affects
-	 * post-push set_sysclk writes -- the probe/set_pdata
-	 * write stays build-gated).  With the value 0 set_sysclk
-	 * never writes bit16.  The writes above are the existing
-	 * update_bits sequence (not a full-register write), so
-	 * every other bit is preserved exactly as before. */
-	if (cs35l41->dsp.pll_force)
-		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
-				   CS35L41_PLL_FORCE_EN_MASK,
-				   1 << CS35L41_PLL_FORCE_EN_SHIFT);
+	/* R4.10 P4: mask bit16 to the effective force (runtime
+	 * override if pushed, else build default) through the
+	 * single helper.  Effective 0 now actively clears a
+	 * previously set bit16 instead of leaving it; effective
+	 * 1 performs the identical R4.9 update_bits set.  The
+	 * six writes above preserve bit16, so this tail is the
+	 * only bit16-affecting step here.  Early-return paths
+	 * above (extclk_freq cached / hibernate STANDBY) write
+	 * nothing; the kcontrol put apply and restore cover
+	 * those cases. */
+	cs35l41_pll_force_apply(cs35l41);
 
 	cs35l41->extclk_freq = freq;
 
@@ -4481,27 +4571,17 @@ static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 		 * after the block below (see there). */
 	}
 
-	/* R4.8 PLL_FORCE_EN build default: when
-	 * CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT=y (the LOS24
-	 * konaauto.conf/konaautoconf.h build switch, default y),
-	 * write bit16 here so it is set from probe/set_pdata
-	 * onward -- including before a preload-path RESUME that
-	 * runs before any hw_params/set_sysclk -- reproducing
-	 * the R4.6 timing.  With the config unset (stock-aligned
-	 * pll0 build) bit16 is never written here.  This write is
-	 * intentionally OUTSIDE the classh block above: TB-J716F
-	 * DT has no cirrus,classh-internal-algo node, so
-	 * classh_algo_enable is false and an in-block write (the
-	 * R4.6 site) never executes on this device.  The kcontrol
-	 * (DSP Debug Pll Force) still governs
-	 * component_set_sysclk writes after it is pushed; its
-	 * initial value is also taken from this build config in
-	 * wm_halo_init(), so pre-push behaviour equals the build
-	 * value everywhere.  No path here ever clears bit16. */
-	if (IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT))
-		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
-				   CS35L41_PLL_FORCE_EN_MASK,
-				   1 << CS35L41_PLL_FORCE_EN_SHIFT);
+	/* R4.10 P4: mask bit16 to the effective force through the
+	 * single helper (runtime override if pushed, else build
+	 * default CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT).  This
+	 * site runs at component probe and on every restore(), so
+	 * effective 0 guarantees probe bit16==0 (actively cleared
+	 * in HW+cache, not merely never set) and effective 1
+	 * reproduces the R4.9 probe write.  Outside the classh
+	 * block above: TB-J716F DT has no
+	 * cirrus,classh-internal-algo node, so classh_algo_enable
+	 * is false and an in-block write never executes here. */
+	cs35l41_pll_force_apply(cs35l41);
 
 	/* R4.8: hardware readback (cache bypass: PLL_CLK_CTRL is
 	 * non-volatile, so a plain regmap_read would return the
@@ -4517,9 +4597,11 @@ static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 				      &pll_ctrl);
 		regcache_cache_bypass(cs35l41->regmap, false);
 		dev_info(cs35l41->dev,
-			 "cs35l41 PLL_FORCE_EN build_default=%d pll_force(sw)=%d PLL_CLK_CTRL=0x%x(%d) bit16=%d\n",
+			 "cs35l41 PLL_FORCE_EN build_default=%d pll_force(sw)=%d effective=%d source=%s PLL_CLK_CTRL=0x%x(%d) bit16=%d\n",
 			 IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT) ? 1 : 0,
 			 cs35l41->dsp.pll_force ? 1 : 0,
+			 cs35l41_pll_force_effective(cs35l41) ? 1 : 0,
+			 cs35l41_pll_force_source(cs35l41),
 			 pll_ctrl, pll_ret,
 			 (pll_ctrl & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0);
 	}
@@ -5082,6 +5164,11 @@ static int cs35l41_restore(struct cs35l41_private *cs35l41)
 		regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 		    CS35L41_PLL_CLK_EN_MASK,
 		    1 << CS35L41_PLL_CLK_EN_SHIFT);
+		/* R4.10 P4: the six writes above preserve bit16;
+		 * mask it to effective here so restore is
+		 * self-guaranteeing even if set_pdata above failed
+		 * early.  No-op when it already matches. */
+		cs35l41_pll_force_apply(cs35l41);
 	}
 
 	if (cs35l41->reset_cache.asp_width >= 0) {
@@ -5478,6 +5565,10 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 
 	/* Register last, after successful probe, for shared-reset grouping. */
 	cs35l41_reset_register(cs35l41);
+
+	/* R4.10 P4 probe-end readback (DSPINITDIAG-gated inside;
+	 * machine-init set_sysclk at bind re-applies after this). */
+	cs35l41_pll_diag_log(cs35l41, "probe_end");
 
 	return 0;
 
