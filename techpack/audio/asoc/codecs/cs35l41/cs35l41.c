@@ -101,6 +101,8 @@ static const unsigned char cs35l41_bst_slope_table[4] = { 0x75, 0x6B, 0x3B,
 static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 					int clk_id, int source,
 					unsigned int freq, int dir);
+static int cs35l41_dai_set_sysclk(struct snd_soc_dai *dai, int clk_id,
+				  unsigned int freq, int dir);
 static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 				   enum cs35l41_cspl_mboxcmd cmd, bool cold_start,
 				   bool allow_none);
@@ -4007,6 +4009,7 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(dai->component);
 	int i;
+	int ret;
 	unsigned int rate = params_rate(params);
 	u8 asp_width, asp_wl;
 	int val = 0;
@@ -4061,6 +4064,24 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 		     << CS35L41_GLOBAL_FS_SHIFT);
 
 	cs35l41_component_set_sysclk(dai->component, 0, 0, sysclk, 0);
+	/* Stock cs35l41_pcm_hw_params (0x104660) then calls
+	 * cs35l41_dai_set_sysclk() -- the TST_FS_MON0 (0x2d10) FS
+	 * monitor windows under the TEST_KEY_CTL sequence -- when
+	 * the SCLK source is in use and the requested sysclk
+	 * differs from the cached cs35l41->sclk (machine init /
+	 * previous stream).  Ours never called it here, leaving
+	 * the FS monitor at the bind-time value after any rate
+	 * change (R4.11-P5).
+	 */
+	if (cs35l41->clksrc == CS35L41_PLLSRC_SCLK &&
+	    sysclk != (unsigned int)cs35l41->sclk) {
+		ret = cs35l41_dai_set_sysclk(dai, 0, sysclk, 0);
+		if (ret) {
+			dev_err(cs35l41->dev,
+				"Can't set dai sysclk %d\n", ret);
+			return ret;
+		}
+	}
 	regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL, &val);
 	dev_info(cs35l41->dev, "%s: After 0x2c04 <= 0x%x\n", __func__, val);
 	/* R4.10 P4: guarantee bit16==effective even when
