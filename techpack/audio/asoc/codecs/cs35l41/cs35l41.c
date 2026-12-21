@@ -1162,25 +1162,29 @@ static bool cs35l41_order_should_defer(struct cs35l41_private *cs35l41)
 	return ret;
 }
 
-static void cs35l41_order_arrive(struct cs35l41_private *cs35l41,
-				 struct snd_soc_dapm_widget *w,
-				 struct snd_kcontrol *kcontrol)
+/* Sequencer lock held.  Ticket-minting core shared by the DAPM
+ * arrival path (cs35l41_order_arrive below) and the worker
+ * completion path: the latter must re-register a deferred
+ * re-entry in the same critical section that ends the finished
+ * ticket, so a concurrent flush either runs first (completion
+ * then sees CANCELLED / no deferred flag and drops it) or runs
+ * after (and cancels the fresh ticket) — never in between
+ * (R4.12-P4 MF-1). */
+static void cs35l41_order_arrive_locked(struct cs35l41_private *cs35l41,
+					struct snd_soc_dapm_widget *w,
+					struct snd_kcontrol *kcontrol)
 {
 	struct cs35l41_order_seq_state *seq = &cs35l41_order_seq;
 	int slot = cs35l41->order_slot;
 
-	mutex_lock(&cs35l41_order_lock);
 	if (cs35l41->order_gone || slot < 0 ||
-	    slot >= CS35L41_ORDER_AMPS || !seq->wq) {
-		mutex_unlock(&cs35l41_order_lock);
+	    slot >= CS35L41_ORDER_AMPS || !seq->wq)
 		return;
-	}
 	if (cs35l41->order_state == CS35L41_ORDER_PENDING) {
 		dev_info(cs35l41->dev,
 			 "R4.12-P4 ORDERARRIVE duplicate ignored amp=%d gen=%u cycle=%u\n",
 			 slot + 1, cs35l41->order_gen,
 			 cs35l41->dsp_power_cycle);
-		mutex_unlock(&cs35l41_order_lock);
 		return;
 	}
 	if (cs35l41->order_work_active) {
@@ -1191,7 +1195,6 @@ static void cs35l41_order_arrive(struct cs35l41_private *cs35l41,
 			 "R4.12-P4 ORDERARRIVE re-entry deferred amp=%d prev_gen=%u cycle=%u\n",
 			 slot + 1, cs35l41->order_gen,
 			 cs35l41->dsp_power_cycle);
-		mutex_unlock(&cs35l41_order_lock);
 		return;
 	}
 	if (!seq->batch_active) {
@@ -1219,6 +1222,14 @@ static void cs35l41_order_arrive(struct cs35l41_private *cs35l41,
 		 cs35l41->dsp_power_cycle);
 	if (seq->n_arrived == CS35L41_ORDER_AMPS)
 		cs35l41_order_dispatch_locked("all4");
+}
+
+static void cs35l41_order_arrive(struct cs35l41_private *cs35l41,
+				 struct snd_soc_dapm_widget *w,
+				 struct snd_kcontrol *kcontrol)
+{
+	mutex_lock(&cs35l41_order_lock);
+	cs35l41_order_arrive_locked(cs35l41, w, kcontrol);
 	mutex_unlock(&cs35l41_order_lock);
 }
 
@@ -1232,6 +1243,7 @@ static void cs35l41_order_work_fn(struct work_struct *work)
 	struct snd_kcontrol *again_kcontrol = NULL;
 	unsigned int gen = 0;
 	bool again = false;
+	bool was_executing = false;
 	bool stale = false;
 	int ret = 0;
 
@@ -1260,26 +1272,37 @@ static void cs35l41_order_work_fn(struct work_struct *work)
 			 cs35l41->dsp_power_cycle);
 	}
 
+	/* R4.12-P4 MF-1: completion and deferred re-registration
+	 * are one critical section.  The deferred ticket is
+	 * re-minted (arrive_locked) here, still under the lock,
+	 * only when the just-finished ticket was EXECUTING and a
+	 * re-entry was deferred during it.  A flush racing this
+	 * section either ran first (state CANCELLED, deferred
+	 * flag cleared by flush: no mint) or runs after the mint
+	 * (cancels the fresh ticket).  Dropping the flag in all
+	 * other cases prevents a stale deferred cycle from being
+	 * consumed by a later ticket's completion. */
 	mutex_lock(&cs35l41_order_lock);
 	if (cs35l41->order_gen == gen &&
 	    cs35l41->order_state != CS35L41_ORDER_PENDING) {
+		was_executing =
+			cs35l41->order_state == CS35L41_ORDER_EXECUTING;
 		cs35l41->order_state = CS35L41_ORDER_NONE;
 		cs35l41->order_worker_task = NULL;
+		again = was_executing && cs35l41->order_deferred_again;
 	}
-	again = cs35l41->order_deferred_again;
+	cs35l41->order_deferred_again = false;
+	cs35l41->order_work_active = false;
 	if (again) {
-		cs35l41->order_deferred_again = false;
 		again_w = cs35l41->order_widget;
 		again_kcontrol = cs35l41->order_kcontrol;
+		cs35l41_order_arrive_locked(cs35l41, again_w,
+					    again_kcontrol);
 	} else {
 		cs35l41->order_widget = NULL;
 		cs35l41->order_kcontrol = NULL;
 	}
-	cs35l41->order_work_active = false;
 	mutex_unlock(&cs35l41_order_lock);
-
-	if (again)
-		cs35l41_order_arrive(cs35l41, again_w, again_kcontrol);
 }
 
 static void cs35l41_order_flush(struct cs35l41_private *cs35l41,
@@ -1301,8 +1324,15 @@ static void cs35l41_order_flush(struct cs35l41_private *cs35l41,
 	}
 	if (was_state == CS35L41_ORDER_PENDING ||
 	    was_state == CS35L41_ORDER_QUEUED ||
-	    was_state == CS35L41_ORDER_EXECUTING)
+	    was_state == CS35L41_ORDER_EXECUTING) {
 		cs35l41->order_state = CS35L41_ORDER_CANCELLED;
+		/* R4.12-P4 MF-1: cancel any re-entry deferred
+		 * during this ticket in the same critical section,
+		 * so worker completion cannot resurrect it after
+		 * teardown (completion also only re-registers
+		 * from EXECUTING, see cs35l41_order_work_fn). */
+		cs35l41->order_deferred_again = false;
+	}
 	if (seq->batch_active && seq->n_arrived == 0) {
 		seq->batch_active = false;
 		cancel_delayed_work(&seq->timeout_work);
