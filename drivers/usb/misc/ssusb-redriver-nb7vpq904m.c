@@ -858,7 +858,8 @@ static int redriver_i2c_probe(struct i2c_client *client,
 	if (ret < 0) {
 		if (redriver->vdd)
 			regulator_disable(redriver->vdd);
-		if (ret == -EIO || ret == -ENXIO)
+		if (ret == -EIO || ret == -ENXIO || ret == -ENOTCONN ||
+		    ret == -ETIMEDOUT)
 			ret = -EPROBE_DEFER;
 		goto destroy_wq;
 	}
