@@ -5130,8 +5130,12 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * Enable edge; HAL may clear this via the DSP Debug Fs Running
 	 * Gate control. */
 	dsp->fs_running_gate = true;
-	/* R4.6: state_poll defaults off (zero behaviour change). */
-	dsp->state_poll = false;
+	/* R4.9: state_poll defaults ON so the first POST_PMU of the
+	 * first boot is captured with no userspace push (the stock HAL
+	 * never writes this kcontrol); the CSPLPOLL worker is started
+	 * from cs35l41_dsp_load_ev on every RESUME when this is set.
+	 * It can still be cleared at runtime via DSP Debug State Poll. */
+	dsp->state_poll = true;
 	/* R4.7: dc_fix defaults off (R4.6 DC branch kept); HAL may set
 	 * this via the DSP Debug Dc Fix control. */
 	dsp->dc_fix = false;
@@ -5144,9 +5148,10 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * bit16 write is build-gated in cs35l41_set_pdata(). */
 	dsp->pll_force =
 		IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT);
-	/* R4.7: virt2_read defaults off (zero behaviour change);
-	 * HAL may set this via the DSP Debug Virt2 Read control. */
-	dsp->virt2_read = false;
+	/* R4.9: virt2_read defaults ON (first-boot auto-capture, no
+	 * userspace push needed); it can still be cleared at runtime
+	 * via the DSP Debug Virt2 Read control. */
+	dsp->virt2_read = true;
 	/* R4.7/R4.8: mute_gate defaults CLOSED (1 = DSP-path unmute
 	 * blocked).  R4.8 final: the gate is permanently closed in
 	 * this build -- the DSP Debug Mute Gate kcontrol put

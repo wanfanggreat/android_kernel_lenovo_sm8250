@@ -161,8 +161,9 @@ struct wm_adsp {
 	 * (no running gate, download on the 0->1 edge even before
 	 * running, provided the firmware coeff controls exist). */
 	bool fs_running_gate;
-	/* R4.6 diagnostics switch: 1 = run the post-RESUME state poll
-	 * described above; 0 (default) = zero behaviour change. */
+	/* R4.6 diagnostics switch, R4.9 default ON: 1 = run the
+	 * post-RESUME state poll described above (auto-capture on
+	 * the first boot with no userspace push); 0 = poll off. */
 	bool state_poll;
 	/* R4.7 alignment switch: 1 = skip the legacy IRQ DC branch
 	 * actions for IRQ1_STATUS2 bit21 in cs35l41_irq (no
@@ -182,10 +183,10 @@ struct wm_adsp {
 	 * read-only "DSP Debug Pll Force Build" kcontrol exports
 	 * the build value. */
 	bool pll_force;
-	/* R4.7 diagnostics switch: 1 = enable the VIRT2 payload /
-	 * late-ACK observation reads in cs35l41_set_csplmboxcmd and
-	 * the extra HALO liveness reads in the state poll;
-	 * 0 (default) = zero behaviour change (no extra reads). */
+	/* R4.7 diagnostics switch, R4.9 default ON: 1 = enable the
+	 * VIRT2 payload / late-ACK observation reads in
+	 * cs35l41_set_csplmboxcmd and the extra HALO liveness reads
+	 * in the state poll; 0 = no extra reads. */
 	bool virt2_read;
 	/* R4.7 safety gate, R4.8 completeness + final hardening:
 	 * 1 (default, gate CLOSED) = hold both hardware mute fields
