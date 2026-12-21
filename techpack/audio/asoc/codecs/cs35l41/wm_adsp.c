@@ -4256,7 +4256,7 @@ int wm_adsp2_preloader_put(struct snd_kcontrol *kcontrol,
 	//flush_work(&dsp->boot_work);
 
 	if (dsp->virt2_read)
-		dev_info(dsp->dev, "DSPINITDIAG preload ctl=%s val=%d ret=0\n",
+		dev_info(dsp->dev, "DSPINITDIAG preload ctl=%s val=%ld ret=0\n",
 			 kcontrol->id.name, ucontrol->value.integer.value[0]);
 	return 0;
 }
