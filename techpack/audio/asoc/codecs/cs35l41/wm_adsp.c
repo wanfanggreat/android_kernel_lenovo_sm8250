@@ -5442,6 +5442,11 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * userspace push needed); it can still be cleared at runtime
 	 * via the DSP Debug Virt2 Read control. */
 	dsp->virt2_read = true;
+	/* R4.10-P2 ready_mode: default off (0) = exact R4.9 behaviour
+	 * (no HALO_STATE polling, zero added reads); HAL may set 1 via
+	 * DSP Debug Ready Mode.
+	 */
+	dsp->ready_mode = false;
 	/* R4.7/R4.8: mute_gate defaults CLOSED (1 = DSP-path unmute
 	 * blocked).  R4.8 final: the gate is permanently closed in
 	 * this build -- the DSP Debug Mute Gate kcontrol put

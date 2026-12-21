@@ -326,6 +326,85 @@ static void cs35l41_diag_vpbr(struct cs35l41_private *cs35l41,
 		cs35l41->fault_count, cs35l41->fault_last_code);
 }
 
+/* R4.10-P2 ready_mode */
+/*
+ * HALO firmware-ready judgement (R4.10-P2), modelled on the
+ * upstream HDA path (cs35l41_hda.c: cs_dsp_run() then
+ * read_poll_timeout on HALO_STATE == HALO_STATE_CODE_RUN,
+ * 1ms interval / 15ms timeout, be32 value).  Polls the real
+ * HALO_STATE coeff control through wm_adsp_read_ctl() (direct
+ * bus read via wm_coeff_read_control(), never the coeff
+ * cache and never the dsp->running software flag) until it
+ * reads RUN (2).  A read error aborts immediately with the
+ * real error; a timeout returns -ETIMEDOUT.  Callers must
+ * not send RESUME on either failure.  DAPM event context
+ * only (may sleep); called from cs35l41_dsp_load_ev after
+ * wm_halo_event() has set HALO_CORE_EN / dsp.running and
+ * before cs35l41_set_csplmboxcmd(RESUME/REINIT).  This is
+ * not equivalent to cs35l41_cspl_wait_ready() (which polls
+ * CSPL_MBOX_STS/DSP_MBOX_2 for a start-legal 0..2) nor to
+ * the post-RESUME state_poll worker, so no wait is duplicated.
+ */
+#define CS35L41_READY_HALO_STATE_RUN	2
+#define CS35L41_READY_POLL_INTERVAL_US	1000
+#define CS35L41_READY_POLL_TIMEOUT_MS	15
+
+static int cs35l41_halo_ready_wait(struct cs35l41_private *cs35l41)
+{
+	s32 halo_state_be = 0;
+	unsigned int first_state = 0xFFFFFFFF;
+	unsigned int last_state = 0xFFFFFFFF;
+	unsigned int polls = 0;
+	bool have_sample = false;
+	ktime_t start_ts = ktime_get();
+	int ret = 0;
+
+	for (;;) {
+		long long elapsed_ms;
+
+		ret = wm_adsp_read_ctl(&cs35l41->dsp, "HALO_STATE",
+				&halo_state_be, sizeof(halo_state_be));
+		polls++;
+		if (ret) {
+			dev_err(cs35l41->dev,
+				"R4.10-P2 ready_mode=1 HALO_STATE read failed: ret=%d polls=%u first=%u last=%u have_sample=%d running=%d halo_booted=%d cycle=%u\n",
+				ret, polls, first_state, last_state,
+				have_sample ? 1 : 0,
+				cs35l41->dsp.running ? 1 : 0,
+				cs35l41->halo_booted ? 1 : 0,
+				cs35l41->dsp_power_cycle);
+			return ret;
+		}
+		if (!have_sample) {
+			first_state = be32_to_cpu(halo_state_be);
+			have_sample = true;
+		}
+		last_state = be32_to_cpu(halo_state_be);
+		elapsed_ms = (long long)ktime_to_ms(
+			ktime_sub(ktime_get(), start_ts));
+		if (last_state == CS35L41_READY_HALO_STATE_RUN) {
+			dev_info(cs35l41->dev,
+				"R4.10-P2 ready_mode=1 HALO_STATE RUN: first=%u last=%u elapsed_ms=%lld polls=%u running=%d halo_booted=%d cycle=%u\n",
+				first_state, last_state, elapsed_ms, polls,
+				cs35l41->dsp.running ? 1 : 0,
+				cs35l41->halo_booted ? 1 : 0,
+				cs35l41->dsp_power_cycle);
+			return 0;
+		}
+		if (elapsed_ms >= CS35L41_READY_POLL_TIMEOUT_MS) {
+			dev_err(cs35l41->dev,
+				"R4.10-P2 ready_mode=1 HALO_STATE timeout: first=%u last=%u elapsed_ms=%lld polls=%u running=%d halo_booted=%d cycle=%u ret=-ETIMEDOUT\n",
+				first_state, last_state, elapsed_ms, polls,
+				cs35l41->dsp.running ? 1 : 0,
+				cs35l41->halo_booted ? 1 : 0,
+				cs35l41->dsp_power_cycle);
+			return -ETIMEDOUT;
+		}
+		usleep_range(CS35L41_READY_POLL_INTERVAL_US,
+			     CS35L41_READY_POLL_INTERVAL_US + 100);
+	}
+}
+
 static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			       struct snd_kcontrol *kcontrol, int event)
 {
@@ -412,6 +491,12 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		 * the next power cycle or the fault-IRQ amp reset path.
 		 */
 		if (cs35l41->dsp.running) {
+			/* R4.10-P2 ready_mode */
+			if (cs35l41->dsp.ready_mode) {
+				ret = cs35l41_halo_ready_wait(cs35l41);
+				if (ret)
+					return ret;
+			}
 			cs35l41_diag_cspl(cs35l41, "N7_resume_pre");
 			ret = cs35l41_cspl_wait_ready(cs35l41, &fw_status,
 						      &sts_polls, &wait_first_ret);
@@ -1141,6 +1226,37 @@ static int cs35l41_dsp_virt2_read_put(struct snd_kcontrol *kcontrol,
 	cs35l41->dsp.virt2_read = v;
 	dev_info(cs35l41->dev,
 		"DSP debug virt2_read=%ld (VIRT2 payload + late observation + HALO liveness reads)\n", v);
+	return 0;
+}
+
+/* R4.10-P2 ready_mode */
+static int cs35l41_dsp_ready_mode_get(struct snd_kcontrol *kcontrol,
+			struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = cs35l41->dsp.ready_mode ? 1 : 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_ready_mode_put(struct snd_kcontrol *kcontrol,
+			struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v != 0 && v != 1)
+		return -EINVAL;
+	cs35l41->dsp.ready_mode = v;
+	dev_info(cs35l41->dev,
+		"DSP debug ready_mode=%ld (applies next DSP power-up)\n", v);
 	return 0;
 }
 
@@ -2670,6 +2786,9 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Virt2 Read", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_virt2_read_get,
 				cs35l41_dsp_virt2_read_put),
+			SOC_SINGLE_EXT("DSP Debug Ready Mode", SND_SOC_NOPM, 0, 1, 0,
+				cs35l41_dsp_ready_mode_get,
+				cs35l41_dsp_ready_mode_put),
 			SOC_SINGLE_EXT("DSP Debug Mute Gate", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_mute_gate_get,
 				cs35l41_dsp_mute_gate_put),

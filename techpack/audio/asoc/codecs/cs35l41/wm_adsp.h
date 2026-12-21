@@ -220,6 +220,12 @@ struct wm_adsp {
 	 * async first-bit21 VIRT2 observation and the extra HALO
 	 * liveness reads in the state poll; 0 = no extra reads. */
 	bool virt2_read;
+	/* R4.10-P2 ready_mode: 1 = poll HALO_STATE==RUN (2) for up to
+	 * 15ms after CORE_EN and before RESUME; 0 (default) = R4.9
+	 * behaviour, no extra reads.  Controlled via DSP Debug
+	 * Ready Mode.
+	 */
+	bool ready_mode;
 	/* R4.7 safety gate, R4.8 completeness + final hardening:
 	 * 1 (default, gate CLOSED) = hold both hardware mute fields
 	 * muted whenever the amp PCM source is DSP -- enforced in
