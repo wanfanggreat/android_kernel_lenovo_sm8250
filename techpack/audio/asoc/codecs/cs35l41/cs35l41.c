@@ -597,8 +597,10 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			/* R4.10-P2 ready_mode */
 			if (cs35l41->dsp.ready_mode) {
 				ret = cs35l41_halo_ready_wait(cs35l41);
-				if (ret)
+				if (ret) {
+					wm_adsp_state_poll_cancel(&cs35l41->dsp);
 					return ret;
+				}
 			}
 			cs35l41_diag_cspl(cs35l41, "N7_resume_pre");
 			ret = cs35l41_cspl_wait_ready(cs35l41, &fw_status,
@@ -759,8 +761,10 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 					 be32_to_cpu(cspl_errorno), errorno_ret,
 					 fw_status,
 					 cs35l41->dsp_power_cycle);
-				if (state_ret)
+				if (state_ret) {
+					wm_adsp_state_poll_cancel(&cs35l41->dsp);
 					return state_ret;
+				}
 				if (be32_to_cpu(cspl_state) !=
 				    CSPL_ST_RUNNING) {
 					dev_err(cs35l41->dev,
@@ -769,6 +773,7 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 						be32_to_cpu(cspl_state),
 						be32_to_cpu(cspl_errorno),
 						cs35l41->dsp_power_cycle);
+					wm_adsp_state_poll_cancel(&cs35l41->dsp);
 					return -ENOMSG;
 				}
 			}
@@ -820,6 +825,8 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			if (mboxcmd != CSPL_MBOX_CMD_PAUSE)
 				cs35l41->cold_pending_resume = false;
 		}
+		if (!cs35l41->dsp.running)
+			wm_adsp_state_poll_cancel(&cs35l41->dsp);
 		/* R4.10-P3 startup_mode: event-order diagnostic;
 		 * ret unchanged (0 on this path). */
 		dev_info(cs35l41->dev,
