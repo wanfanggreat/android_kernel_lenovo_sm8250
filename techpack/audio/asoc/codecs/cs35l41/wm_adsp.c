@@ -965,8 +965,15 @@ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
 	struct wm_adsp *dsp = snd_soc_component_get_drvdata(component);
 	int ret = 0;
 
-	if (ucontrol->value.enumerated.item[0] == dsp[e->shift_l].fw)
+	if (ucontrol->value.enumerated.item[0] == dsp[e->shift_l].fw) {
+		if (dsp[e->shift_l].virt2_read)
+			dev_info(dsp[e->shift_l].dev,
+				 "DSPINITDIAG fw_put ctl=%s req=%u cur=%d ret=0\n",
+				 kcontrol->id.name,
+				 ucontrol->value.enumerated.item[0],
+				 dsp[e->shift_l].fw);
 		return 0;
+	}
 
 	/* Bound by this instance's firmware list, not the global
 	 * table size: DT platforms have num_firmwares entries
@@ -975,8 +982,15 @@ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
 	 * ARRAY_SIZE(wm_adsp_fw), preserving the old bound there.
 	 */
 	if (ucontrol->value.enumerated.item[0] >=
-	    dsp[e->shift_l].num_firmwares)
+	    dsp[e->shift_l].num_firmwares) {
+		if (dsp[e->shift_l].virt2_read)
+			dev_info(dsp[e->shift_l].dev,
+				 "DSPINITDIAG fw_put ctl=%s req=%u cur=%d ret=-EINVAL\n",
+				 kcontrol->id.name,
+				 ucontrol->value.enumerated.item[0],
+				 dsp[e->shift_l].fw);
 		return -EINVAL;
+	}
 
 	mutex_lock(&dsp[e->shift_l].pwr_lock);
 
@@ -987,6 +1001,12 @@ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
 
 	mutex_unlock(&dsp[e->shift_l].pwr_lock);
 
+	if (dsp[e->shift_l].virt2_read)
+		dev_info(dsp[e->shift_l].dev,
+			 "DSPINITDIAG fw_put ctl=%s req=%u cur=%d ret=%d\n",
+			 kcontrol->id.name,
+			 ucontrol->value.enumerated.item[0],
+			 dsp[e->shift_l].fw, ret);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(wm_adsp_fw_put);
@@ -1461,6 +1481,25 @@ static int wm_coeff_write_acked_control(struct wm_coeff_ctl *ctl,
 	return -ETIMEDOUT;
 }
 
+/* R4.9 DSPINITDIAG: coeff subnames whose bus writes are logged
+ * (read-only observation, only when virt2_read is on) at stream
+ * start: HAL calibration, channel balance and the fast-switch
+ * delta download.  CH_BAL is the subname the protection firmware
+ * publishes; CSPL_CHANNEL_BALANCE is kept for completeness. */
+static bool wm_adsp_dspinitdiag_watched(const char *subname)
+{
+	if (!subname)
+		return false;
+	return !strcmp(subname, "CAL_R") ||
+		!strcmp(subname, "CAL_AMBIENT") ||
+		!strcmp(subname, "CAL_STATUS") ||
+		!strcmp(subname, "CAL_CHECKSUM") ||
+		!strcmp(subname, "CH_BAL") ||
+		!strcmp(subname, "CSPL_CHANNEL_BALANCE") ||
+		!strcmp(subname, "CSPL_UPDATE_PARAMS_CONFIG") ||
+		!strcmp(subname, "CSPL_COMMAND");
+}
+
 static int wm_coeff_write_control(struct wm_coeff_ctl *ctl, const void *buf,
 				  size_t len)
 {
@@ -1478,6 +1517,13 @@ static int wm_coeff_write_control(struct wm_coeff_ctl *ctl, const void *buf,
 		return -ENOMEM;
 
 	ret = regmap_raw_write(dsp->regmap, reg, scratch, len);
+	/* R4.9 DSPINITDIAG: this funnel covers wm_adsp_write_ctl(),
+	 * wm_coeff_put/tlv puts while running, wm_coeff_k_put() and
+	 * the wm_coeff_sync_controls() flush of HAL-cached puts at
+	 * POST_PMU, so the logged ret is the actual bus-write result. */
+	if (dsp->virt2_read && wm_adsp_dspinitdiag_watched(ctl->subname))
+		adsp_info(dsp, "DSPINITDIAG coeff=%s len=%zu ret=%d\n",
+			  ctl->subname, len, ret);
 	if (ret) {
 		adsp_err(dsp, "Failed to write %zu bytes to %x: %d\n", len, reg,
 			 ret);
@@ -1562,6 +1608,9 @@ static int wm_coeff_put_acked(struct snd_kcontrol *kctl,
 
 	mutex_unlock(&ctl->dsp->pwr_lock);
 
+	if (ctl->dsp->virt2_read && wm_adsp_dspinitdiag_watched(ctl->subname))
+		adsp_info(ctl->dsp, "DSPINITDIAG acked coeff=%s val=%u ret=%d\n",
+			  ctl->subname, val, ret);
 	return ret;
 }
 
@@ -4206,6 +4255,9 @@ int wm_adsp2_preloader_put(struct snd_kcontrol *kcontrol,
 
 	//flush_work(&dsp->boot_work);
 
+	if (dsp->virt2_read)
+		dev_info(dsp->dev, "DSPINITDIAG preload ctl=%s val=%d ret=0\n",
+			 kcontrol->id.name, ucontrol->value.integer.value[0]);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_adsp2_preloader_put);

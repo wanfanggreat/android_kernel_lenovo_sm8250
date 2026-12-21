@@ -1862,6 +1862,7 @@ static int cs35l41_fast_switch_en_put(struct snd_kcontrol *kcontrol,
 		snd_soc_component_get_drvdata(component);
 	bool en = ucontrol->value.integer.value[0];
 	bool gate_open;
+	int ret = 0;
 
 	/*
 	 * Stock cs35l41_fast_switch_en_put downloads the currently
@@ -1885,11 +1886,20 @@ static int cs35l41_fast_switch_en_put(struct snd_kcontrol *kcontrol,
 				"DSP debug fs_running_gate=0: fast-switch Enable edge before DSP running (file_idx=%u)\n",
 				cs35l41->fast_switch_file_idx);
 		cs35l41->fast_switch_en = en;
-		return cs35l41_do_fast_switch(cs35l41);
+		ret = cs35l41_do_fast_switch(cs35l41);
+		if (cs35l41->dsp.virt2_read)
+			dev_info(cs35l41->dev,
+				 "DSPINITDIAG FastEnable en=%d file_idx=%u ret=%d\n",
+				 en, cs35l41->fast_switch_file_idx, ret);
+		return ret;
 	}
 
 	cs35l41->fast_switch_en = en;
 
+	if (cs35l41->dsp.virt2_read)
+		dev_info(cs35l41->dev,
+			 "DSPINITDIAG FastEnable en=%d file_idx=%u ret=0\n",
+			 en, cs35l41->fast_switch_file_idx);
 	return 0;
 }
 
@@ -1908,6 +1918,9 @@ static int cs35l41_fast_switch_file_put(struct snd_kcontrol *kcontrol,
 
 	if (i >= soc_enum->items) {
 		dev_err(cs35l41->dev, "Invalid mixer input (%u)\n", i);
+		if (cs35l41->dsp.virt2_read)
+			dev_info(cs35l41->dev,
+				 "DSPINITDIAG FastFile req=%u ret=-EINVAL\n", i);
 		return -EINVAL;
 	}
 	if ((i != cs35l41->fast_switch_file_idx) && cs35l41->fast_switch_en) {
@@ -1923,6 +1936,11 @@ static int cs35l41_fast_switch_file_put(struct snd_kcontrol *kcontrol,
 
 	cs35l41->fast_switch_file_idx = i;
 
+	if (cs35l41->dsp.virt2_read)
+		dev_info(cs35l41->dev,
+			 "DSPINITDIAG FastFile req=%u idx=%u en=%d do_ret=%d ret=0\n",
+			 i, cs35l41->fast_switch_file_idx,
+			 cs35l41->fast_switch_en, ret);
 	return 0;
 }
 
