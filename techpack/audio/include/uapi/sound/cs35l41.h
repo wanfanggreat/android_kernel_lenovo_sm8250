@@ -138,6 +138,30 @@ struct cs35l41_private {
 	 * or the full PRE_PMD teardown; survives a warm
 	 * Main AMP POST_PMD (PAUSE) by design. */
 	bool cold_pending_resume;
+	/* R4.12-P4 startup_order: 0 = auto/natural (default,
+	 * inline stock load path), 1 = SPK1->2->3->4,
+	 * 2 = SPK4->3->2->1, 3 = SPK2->4->1->3.  Set via the
+	 * "DSP Debug Startup Order" kcontrol.  The sequencer
+	 * state itself is shared across the four instances
+	 * (file-static in cs35l41.c); these per-instance fields
+	 * are that instance's ticket.  order_slot is 0..3 for
+	 * SPK1..SPK4 from the DT reg (0x40..0x43 on this
+	 * platform), -1 = unknown (sequencer bypassed).
+	 * order_state/order_gen/order_work_active/
+	 * order_deferred_again/order_worker_task and the
+	 * widget/kcontrol snapshot are guarded by the
+	 * sequencer mutex in cs35l41.c. */
+	unsigned int dsp_startup_order;
+	int order_slot;
+	unsigned int order_gen;
+	int order_state;
+	bool order_work_active;
+	bool order_deferred_again;
+	bool order_gone;
+	struct task_struct *order_worker_task;
+	struct work_struct order_work;
+	struct snd_soc_dapm_widget *order_widget;
+	struct snd_kcontrol *order_kcontrol;
 };
 
 int cs35l41_probe(struct cs35l41_private *cs35l41,
