@@ -3167,21 +3167,20 @@ static DECLARE_TLV_DB_SCALE(amp_gain_tlv, 0, 1, 1);
  * vpbr_* declaration order, text arrays and aud_controls order
  * match the stock symbols/strings exactly, and cross-check
  * against tree evidence: the fields pack VPBR_CFG without
- * overlap (0/8/12/16/19/21), probe VPBR_CFG=0x0200530E then
- * decodes to attack-rate/wait/release index 0 (the mixer
- * defaults), and VPBR Enable on PWR_CTRL3 bit12 matches the
- * probe regmap_update_bits(PWR_CTRL3, 0x1000, 0x1000) brownout
- * init already in this tree.  Verify by VPBR_CFG readback on
- * the next real-device DSP test (see commit message).
+ * overlap (0/8/12/16/19/21), and the mixer defaults decode
+ * to attack-rate/wait/release index 0 with VPBR Enable on
+ * PWR_CTRL3 bit12.  There is no probe-time VPBR init in
+ * stock (R4.13-K1 removed ours); verify by VPBR_CFG
+ * readback on the next real-device DSP test.
  *
  * Note: mixer_paths.xml already carries these seven initial
  * controls per amp; they were silently skipped while the
  * controls were missing.  Adding them makes audio_route_init
  * apply the stock Lenovo defaults at boot (threshold index 21
- * = 3.399, max attenuation 5, attack volume index 3 = 0.5dB);
- * the probe VPBR_CFG write remains as the base value for bits
- * no control owns (e.g. bit25).  No gain/boost values beyond
- * these stock mixer fields are changed.
+ * = 3.399, max attenuation 5, attack volume index 3 = 0.5dB).
+ * No gain/boost values beyond these stock mixer fields are
+ * changed; no probe-time VPBR_CFG write seeds bits no
+ * control owns (those keep regcache/reset defaults).
  */
 static const char *const cs35l41_vpbr_rel_rate_text[] = {
 	"5ms", "10ms", "25ms", "50ms", "100ms", "250ms", "500ms", "1000ms"};
@@ -6337,14 +6336,12 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 			__func__);
 		goto err;
 	}
-	//init brownout parameter
-	ret = regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL3, 0x1000,
-				 0x1000);
-#if defined(CONFIG_MACH_XIAOMI_APOLLO)
-	ret = regmap_write(cs35l41->regmap, CS35L41_VPBR_CFG, 0x0200530C);
-#else
-	ret = regmap_write(cs35l41->regmap, CS35L41_VPBR_CFG, 0x0200530E);
-#endif
+	/* R4.13-K1: no probe-time VPBR init. Stock writes neither
+	 * VPBR_CFG nor PWR_CTRL3 bit12 at probe; the vpbr_* mixer
+	 * controls below own both (HAL writes VPBR_CFG=0x02003515
+	 * at playback, R4.9 A2 readback). Bits no control owns
+	 * keep their regcache/reset defaults.
+	 */
 #if defined(CONFIG_MACH_XIAOMI_CAS) || defined(CONFIG_MACH_XIAOMI_ALIOTH)
 	ret = regmap_write(cs35l41->regmap, CS35L41_DAC_MSM_CFG, 0x00100000);
 #endif
