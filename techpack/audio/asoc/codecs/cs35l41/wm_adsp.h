@@ -278,8 +278,8 @@ struct wm_adsp {
 	/* R4.7 safety gate, R4.8 completeness + final hardening:
 	 * 1 (default, gate CLOSED) = hold both hardware mute fields
 	 * muted whenever the amp PCM source is DSP -- enforced in
-	 * cs35l41_digital_mute, MainAMP POST_PMU, the Digital PCM
-	 * Volume put, the hibernate-exit restore tail and the
+	 * MainAMP POST_PMU, the Digital PCM Volume put, the
+	 * hibernate-exit restore tail and the
 	 * amp-reset regcache sync scrub (cs35l41.c mute-gate
 	 * helpers).  ASP source is never gated.  In this build the
 	 * gate is permanently closed: the "DSP Debug Mute Gate"

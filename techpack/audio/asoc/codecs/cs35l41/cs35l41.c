@@ -3689,10 +3689,9 @@ static int cs35l41_amp_enable_put(struct snd_kcontrol *kcontrol,
 }
 
 /*
- * R4.8: Digital PCM Volume shares AMP_DIG_VOL_CTRL (0x6000) with
- * cs35l41_digital_mute -- the mute/unmute difference is exactly
- * this register's bits [13:3] field (0x400 = muted, 0x000 =
- * unmuted), so a plain SOC_SINGLE_SX_TLV put would let any
+ * R4.8: Digital PCM Volume owns AMP_DIG_VOL_CTRL (0x6000)
+ * bits [13:3] (0x400 = muted, 0x000 = unmuted), so a plain
+ * SOC_SINGLE_SX_TLV put would let any
  * volume write unmute the amp behind the closed DSP mute gate.
  * The descriptor below is identical to SOC_SINGLE_SX_TLV (same
  * name/info/get/TLV/private_value) except .put: when the gate
@@ -3701,8 +3700,8 @@ static int cs35l41_amp_enable_put(struct snd_kcontrol *kcontrol,
  * exactly snd_soc_put_volsw_sx.  Get still reads the field back,
  * so a blocked put is visible as the muted field value.  Note a
  * put that lands before the PCM Source mux selects DSP (stale
- * ASP cache) passes here; the stream-start
- * digital_mute/POST_PMU enforcement then still ends muted.
+ * ASP cache) passes here; the stream-start Main AMP POST_PMU
+ * enforcement then still ends muted.
  */
 static int cs35l41_dig_vol_put(struct snd_kcontrol *kcontrol,
 			       struct snd_ctl_elem_value *ucontrol)
@@ -4227,9 +4226,9 @@ static void cs35l41_pcm_source_event(struct cs35l41_private *cs35l41)
  * R4.8 mute-gate enforcement helpers.  The gate (DSP Debug Mute
  * Gate kcontrol, default CLOSED) must hold the amp output muted
  * on the DSP PCM path regardless of which path asks for unmute
- * or in which order paths run: cs35l41_digital_mute (DAI op),
- * MainAMP POST_PMU, the Digital PCM Volume mixer put (same
- * 0x6000 field digital_mute programs), the hibernate ctl-cache
+ * or in which order paths run: MainAMP POST_PMU, the
+ * Digital PCM Volume mixer put (same 0x6000 field), the
+ * hibernate ctl-cache
  * rewrite (via the cs35l41_restore() tail) and the amp-reset
  * regcache_sync replay all funnel through
  * cs35l41_mute_gate_force_muted() below.  ASP source is never
@@ -4248,9 +4247,8 @@ static bool cs35l41_mute_gate_blocking(struct cs35l41_private *cs35l41)
  * Force both hardware mute fields to their muted values through
  * regmap (so the regcache holds the muted values and a later
  * regcache_sync() replays muted, never a stale unmuted value):
- * AMP_DIG_VOL_CTRL (0x6000) bits [13:3] to the digital_mute
- * mute field (0x400 << 3, exactly as the mute branch of
- * cs35l41_digital_mute programs it) and AMP_OUT_MUTE bit4 to 1.
+ * AMP_DIG_VOL_CTRL (0x6000) bits [13:3] to the muted field
+ * value (0x400 << 3) and AMP_OUT_MUTE bit4 to 1.
  * Caller must already have decided the gate is blocking via
  * cs35l41_mute_gate_blocking().  Logs once per transition into
  * the blocked state (the flag is cleared by any non-blocking
@@ -5041,49 +5039,6 @@ static int cs35l41_dai_set_sysclk(struct snd_soc_dai *dai, int clk_id,
 	return 0;
 }
 
-static int cs35l41_digital_mute(struct snd_soc_dai *dai, int mute)
-{
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(dai->component);
-	bool gate_blocking = false;
-
-	dev_dbg(cs35l41->dev, "%s: %d\n", __func__, mute);
-	pr_debug("++++>CSPL: %s, mute = %d.\n", __func__, mute);
-
-	/* R4.7 mute gate (default CLOSED), R4.8 completeness: an
-	 * unmute request on the DSP PCM path is forced back to mute
-	 * while the gate is closed.  cs35l41_mute_gate_blocking()
-	 * refreshes pcm_source_dsp from DAC_PCM1_SRC (0x32=DSP,
-	 * 0x08=ASP) so a PCM Source mux change that did not run a
-	 * MainAMP event cannot leave a stale DSP/ASP decision.
-	 * ASP source is never gated.  Release is a plain DSP Debug
-	 * Mute Gate kcontrol write -- no other kernel condition
-	 * releases it.  Blocking goes through
-	 * cs35l41_mute_gate_force_muted() so both hardware mute
-	 * fields (0x6000 and AMP_OUT_MUTE) end muted and the regcache
-	 * holds muted values; the non-blocking mute/unmute writes
-	 * below are byte-identical to R4.7. */
-	if (!mute && cs35l41_mute_gate_blocking(cs35l41))
-		gate_blocking = true;
-	if (gate_blocking) {
-		cs35l41_mute_gate_force_muted(cs35l41);
-		mdelay(30);
-	} else {
-		cs35l41->dsp.mute_gate_blocked = false;
-		if (mute) {
-			regmap_update_bits(cs35l41->regmap, 0x6000, 0x7ff << 3,
-					   0x400 << 3 | 0x7);
-			mdelay(30);
-		} else {
-			regmap_update_bits(cs35l41->regmap, 0x6000, 0x7ff << 3,
-					   0x0 << 3 | 0x4);
-		}
-	}
-
-	pr_debug("---->CSPL: %s.\n", __func__);
-	return 0;
-}
-
 static int cs35l41_boost_config(struct cs35l41_private *cs35l41, int boost_ind,
 				int boost_cap, int boost_ipk)
 {
@@ -5488,7 +5443,6 @@ static const struct snd_soc_dai_ops cs35l41_ops = {
 	.set_fmt = cs35l41_set_dai_fmt,
 	.hw_params = cs35l41_pcm_hw_params,
 	.set_sysclk = cs35l41_dai_set_sysclk,
-	.digital_mute = cs35l41_digital_mute,
 };
 
 static struct snd_soc_dai_driver cs35l41_dai[] = {
