@@ -111,7 +111,7 @@ static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41);
 
 /* PLL_FORCE_EN (bit16) is build-configured only.  Every site that
  * can affect PLL_CLK_CTRL bit16 funnels through
- * cs35l41_pll_force_apply(), which masks bit16 to the build
+ * cs35l41_pll_bit16_apply(), which masks bit16 to the build
  * default CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT (see
  * techpack/audio/config/konaauto.conf + konaautoconf.h; default
  * off, stock-aligned) in both hardware and regcache.  With the
@@ -119,7 +119,7 @@ static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41);
  * programs the PLL only on an actual freq/clksrc change; this
  * helper then (and at probe, hw_params, restore and amp-reset
  * replay) only masks bit16. */
-static int cs35l41_pll_force_apply(struct cs35l41_private *cs35l41)
+static int cs35l41_pll_bit16_apply(struct cs35l41_private *cs35l41)
 {
 	return regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 				  CS35L41_PLL_FORCE_EN_MASK,
@@ -226,120 +226,17 @@ static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
 					*polls_out = i + 1;
 				if (first_ret_out)
 					*first_ret_out = first_ret;
-				if (i > 0)
-					dev_info(cs35l41->dev,
-						"CSPL STS ready after %u polls (cycle %u): dsp_mbox_2_cspl_mbox_sts_0x13004=0x%x\n",
-						i + 1, cs35l41->dsp_power_cycle, sts);
 				return 0;
 			}
 		}
 		if (i < 99)
 			usleep_range(1000, 1100);
 	}
-	{
-		s32 cspl_state = 0, cspl_errorno = 0;
-		unsigned int pwr = 0, pll = 0;
-		int state_ret, errorno_ret, pwr_ret, pll_ret;
-
-		state_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE",
-					&cspl_state, sizeof(s32));
-		errorno_ret = wm_adsp_read_ctl(&cs35l41->dsp,
-					"CSPL_ERRORNO", &cspl_errorno,
-					sizeof(s32));
-		pwr_ret = regmap_read(cs35l41->regmap, CS35L41_PWR_CTRL1,
-					&pwr);
-		pll_ret = regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
-					&pll);
-		dev_err(cs35l41->dev,
-			"CSPL STS diag (cycle %u): dsp_mbox_2_cspl_mbox_sts_0x13004_last=0x%x bus_ret=%d "
-			"first_ret=%d polls=%u "
-			"halo_booted=%d dsp_booted=%d dsp_running=%d "
-			"pwr_ctrl1_global_en=%u(%d) pll_clk_ctrl_force_bit16=%u(%d) "
-			"cspl_state=0x%x(%d) cspl_errorno=0x%x(%d)\n",
-			cs35l41->dsp_power_cycle, *sts_out, ret, first_ret, 100,
-			cs35l41->halo_booted, cs35l41->dsp.booted,
-			cs35l41->dsp.running,
-			(pwr & CS35L41_GLOBAL_EN_MASK) ? 1 : 0, pwr_ret,
-			(pll & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0, pll_ret,
-			be32_to_cpu(cspl_state), state_ret,
-			be32_to_cpu(cspl_errorno), errorno_ret);
-	}
 	if (polls_out)
 		*polls_out = 100;
 	if (first_ret_out)
 		*first_ret_out = first_ret;
 	return ret ? ret : -ETIMEDOUT;
-}
-
-/* R4.5 P4/P5 diagnostics: direct DSP RAM readback of CSPL_STATE /
- * CSPL_ERRORNO plus a VPBR snapshot.  wm_adsp_read_ctl reads
- * the firmware RAM image over the bus (both controls are
- * VOLATILE; the coeff cache is never populated for them), so
- * values are hardware truth when the printed ret is 0.  All
- * callers are DAPM event contexts; never call from IRQ. */
-static void cs35l41_diag_cspl(struct cs35l41_private *cs35l41,
-				const char *node)
-{
-	s32 state = 0, errorno = 0;
-	int state_ret, errorno_ret;
-
-	state_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE",
-			&state, sizeof(s32));
-	errorno_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_ERRORNO",
-			&errorno, sizeof(s32));
-	dev_info(cs35l41->dev,
-		"CSPLDIAG node=%s cycle=%u state=0x%x(%d) errorno=0x%x(%d) "
-		"running=%d booted=%d fw=%d\n",
-		node, cs35l41->dsp_power_cycle,
-		be32_to_cpu(state), state_ret,
-		be32_to_cpu(errorno), errorno_ret,
-		cs35l41->dsp.running, cs35l41->dsp.booted, cs35l41->dsp.fw);
-}
-
-static void cs35l41_diag_vpbr(struct cs35l41_private *cs35l41,
-				const char *phase)
-{
-	unsigned int status1 = 0, raw1 = 0, vpbr_status = 0;
-	unsigned int vpbr_cfg = 0, pwr1 = 0, pwr3 = 0;
-	s32 state = 0, errorno = 0, vmon_low = 0, atten = 0;
-	int ret_status1, ret_raw1, ret_vs, ret_cfg, ret_pwr1, ret_pwr3;
-	int state_ret, errorno_ret, vmon_ret, atten_ret;
-
-	regcache_cache_bypass(cs35l41->regmap, true);
-	ret_vs = regmap_read(cs35l41->regmap, CS35L41_VPBR_STATUS,
-			&vpbr_status);
-	ret_cfg = regmap_read(cs35l41->regmap, CS35L41_VPBR_CFG,
-			&vpbr_cfg);
-	ret_pwr1 = regmap_read(cs35l41->regmap, CS35L41_PWR_CTRL1,
-			&pwr1);
-	regcache_cache_bypass(cs35l41->regmap, false);
-	ret_status1 = regmap_read(cs35l41->regmap,
-			CS35L41_IRQ1_STATUS1, &status1);
-	ret_raw1 = regmap_read(cs35l41->regmap,
-			CS35L41_IRQ1_RAW_STATUS1, &raw1);
-	ret_pwr3 = regmap_read(cs35l41->regmap, CS35L41_PWR_CTRL3, &pwr3);
-	state_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE",
-			&state, sizeof(s32));
-	errorno_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_ERRORNO",
-			&errorno, sizeof(s32));
-	vmon_ret = wm_adsp_read_ctl(&cs35l41->dsp,
-			"BDLOG_VMON_LOW_FLAG", &vmon_low, sizeof(s32));
-	atten_ret = wm_adsp_read_ctl(&cs35l41->dsp, "ATTENUATION",
-			&atten, sizeof(s32));
-	dev_info(cs35l41->dev,
-		"VPBRDIAG cycle=%u phase=%s status1=0x%x(%d) raw1=0x%x(%d) "
-		"vpbr_status=0x%x(%d) vpbr_cfg=0x%x(%d) pwr1=0x%x(%d) "
-		"pwr3_vpbr_en=%u(%d) state=0x%x(%d) errorno=0x%x(%d) "
-		"vmon_low=0x%x(%d) atten=0x%x(%d) fault=%u/%u\n",
-		cs35l41->dsp_power_cycle, phase, status1, ret_status1,
-		raw1, ret_raw1, vpbr_status, ret_vs, vpbr_cfg, ret_cfg,
-		pwr1, ret_pwr1,
-		(pwr3 & (1 << CS35L41_VPBR_EN_SHIFT)) ? 1 : 0, ret_pwr3,
-		be32_to_cpu(state), state_ret,
-		be32_to_cpu(errorno), errorno_ret,
-		be32_to_cpu(vmon_low), vmon_ret,
-		be32_to_cpu(atten), atten_ret,
-		cs35l41->fault_count, cs35l41->fault_last_code);
 }
 
 static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
@@ -357,7 +254,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
-		cs35l41->dsp_power_cycle++;
 		if (!cs35l41->halo_booted || !cs35l41->dsp.booted) {
 			ret = wm_halo_event(w, kcontrol, event);
 			if (ret) {
@@ -389,7 +285,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		 * the next power cycle or the fault-IRQ amp reset path.
 		 */
 		if (cs35l41->dsp.running) {
-			cs35l41_diag_cspl(cs35l41, "N7_resume_pre");
 			ret = cs35l41_cspl_wait_ready(cs35l41, &fw_status,
 						      &sts_polls, &wait_first_ret);
 			if (ret) {
@@ -401,10 +296,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			cs35l41->cspl_sts_last = fw_status;
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
-			dev_info(cs35l41->dev,
-				"CSPL mailbox start: dsp_mbox_2_cspl_mbox_sts_0x13004=%u cmd=%d ret=%d cycle=%u\n",
-				fw_status, mboxcmd, ret,
-					cs35l41->dsp_power_cycle);
 			if (ret) {
 				dev_err(cs35l41->dev,
 					"CSPL mailbox start failed (dsp_mbox_2_cspl_mbox_sts_0x13004=%u cmd=%d): %d\n",
@@ -1059,7 +950,7 @@ static int cs35l41_amp_reset_member_restore(
 	 * force is 0.  cs35l41_restore()/set_pdata re-applies the
 	 * same mask to hardware right after the sync. */
 	regcache_cache_only(cs35l41->regmap, true);
-	cs35l41_pll_force_apply(cs35l41);
+	cs35l41_pll_bit16_apply(cs35l41);
 	regcache_cache_only(cs35l41->regmap, false);
 	regcache_sync(cs35l41->regmap);
 	regmap_update_bits(cs35l41->regmap, CS35L41_DSP_CLK_CTRL,
@@ -1682,16 +1573,10 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	int sts_ret = 0;
 	int mask_ret = 0;
 	unsigned int sts, i;
-	unsigned int first_sts = 0xFFFFFFFF;
 	unsigned int final_sts = 0xFFFFFFFF;
-	unsigned int polls = 0;
 	bool ack = false;
 	bool matched = false;
-	s32 diag_state = 0, diag_errorno = 0;
-	int diag_state_ret = 0, diag_errorno_ret = 0;
 	unsigned int ack_polls_max;
-	unsigned int ack_polls = 0;
-	unsigned int ack_at = 0;
 
 	/* Stock 5-poll ACK window (1 ms polls). */
 	ack_polls_max = 5;
@@ -1740,7 +1625,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	} else {
 		/* Poll for DSP ACK */
 		for (i = 0; i < ack_polls_max; i++) {
-			ack_polls++;
 			usleep_range(1000, 1010);
 			ret = regmap_read(cs35l41->regmap,
 					CS35L41_IRQ1_STATUS2, &sts);
@@ -1757,12 +1641,9 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 						CS35L41_IRQ1_STATUS2,
 						1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
 				ack = true;
-				ack_at = ack_polls;
 				break;
 			}
 		}
-
-
 
 		if (!ack)
 			dev_err(cs35l41->dev,
@@ -1795,9 +1676,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 						CS35L41_CSPL_MBOX_STS, &sts);
 				if (sts_ret < 0)
 					break;
-				polls++;
-				if (i == 0)
-					first_sts = sts;
 				final_sts = sts;
 				if (cs35l41_is_csplmboxsts_correct(
 						cmd,
@@ -1831,8 +1709,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 					"Failed to read CSPL_MBOX_STS (DSP_MBOX_2, 0x13004): %d\n",
 					sts_ret);
 			} else {
-				polls = 1;
-				first_sts = sts;
 				final_sts = sts;
 				if (sts <= CSPL_MBOX_STS_HIBERNATE)
 					cs35l41->cspl_sts_last = sts;
@@ -1859,30 +1735,9 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			-ETIMEDOUT : -ENOMSG;
 	else
 		ret = first_ret;
-	/* R4.10-P1: the R4.7 late-VIRT2 -ETIMEDOUT forcing is gone
-	 * with the synchronous late loop; a no-ACK command now
-	 * returns -ETIMEDOUT when the (immediate) final STS read
-	 * matches the expected state and -ENOMSG otherwise, as in
-	 * every non-late path before.  Bus-error priority above is
-	 * unchanged. */
 	if (!ret && mask_ret < 0)
 		ret = mask_ret;
 
-	diag_state_ret = wm_adsp_read_ctl(&cs35l41->dsp, "CSPL_STATE",
-			&diag_state, sizeof(s32));
-	diag_errorno_ret = wm_adsp_read_ctl(&cs35l41->dsp,
-			"CSPL_ERRORNO", &diag_errorno, sizeof(s32));
-	dev_info(cs35l41->dev,
-		"CSPL mbox diag: cycle=%u cmd=%d ack=%d dsp_mbox_2_cspl_mbox_sts_0x13004_first=0x%x "
-		"dsp_mbox_2_cspl_mbox_sts_0x13004_final=0x%x polls=%u wait_ms=%u ret=%d first_ret=%d sts_ret=%d "
-		"mask_ret=%d cold=%d ack_polls=%u ack_at=%u ack_max=%u cspl_state=0x%x(%d) cspl_errorno=0x%x(%d)\n",
-		cs35l41->dsp_power_cycle, cmd, ack ? 1 : 0,
-		first_sts, final_sts, polls, polls > 1 ? polls - 1 : 0,
-		ret, first_ret, sts_ret, mask_ret,
-			cold_start ? 1 : 0, ack_polls, ack_at,
-			ack_polls_max,
-				be32_to_cpu(diag_state), diag_state_ret,
-				be32_to_cpu(diag_errorno), diag_errorno_ret);
 
 	return ret;
 }
@@ -2467,7 +2322,6 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
 						cs35l41_pup_patch,
 						ARRAY_SIZE(cs35l41_pup_patch));
-						cs35l41_diag_vpbr(cs35l41, "pre_global_en");
 
 		/*
 		 * Stock main_amp_event event 2 order: cached AMP
@@ -2489,7 +2343,6 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 					1 << CS35L41_GLOBAL_EN_SHIFT);
 		regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
 				   1 << CS35L41_AMP_MUTE_SHIFT, 0);
-					cs35l41_diag_vpbr(cs35l41, "post_global_en");
 		regmap_update_bits(cs35l41->regmap, CS35L41_IRQ1_MASK1,
 					CS35L41_VPBR_FLAG_MASK, 0);
 		break;
@@ -2515,18 +2368,12 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 			} else {
 				mboxcmd = CSPL_MBOX_CMD_PAUSE;
 			}
-			/* POST_PMD is never a cold start: stock 5-poll ACK window. */
-			cs35l41_diag_cspl(cs35l41, "N10a_pre_pause");
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
 			/* Consume reload_tuning only on success so a
 			 * failed STOP_PRE_REINIT keeps its intent for
 			 * the next cycle instead of degrading to PAUSE. */
 			if (!ret && cs35l41->reload_tuning)
 				cs35l41->reload_tuning = false;
-			dev_info(cs35l41->dev,
-				 "CSPL mailbox stop: cmd=%d ret=%d cycle=%u\n",
-				mboxcmd, ret,
-					cs35l41->dsp_power_cycle);
 			regmap_write(cs35l41->regmap,
 				     CS35L41_DSP_VIRT1_MBOX_8, 0);
 		}
@@ -2962,7 +2809,7 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 	 * Skipped on the hibernate-STANDBY early return
 	 * above (part asleep; restore applies on wake).
 	 */
-	cs35l41_pll_force_apply(cs35l41);
+	cs35l41_pll_bit16_apply(cs35l41);
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
@@ -3098,7 +2945,7 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 	 * POST_PMD (stock does not clear its cached sclk there
 	 * either; PLL_CLK_CTRL is non-volatile and POST_PMD only
 	 * clears GLOBAL_EN), and hw_params still guarantees
-	 * PLL_FORCE_EN via cs35l41_pll_force_apply() afterwards.
+	 * PLL_FORCE_EN via cs35l41_pll_bit16_apply() afterwards.
 	 * A changed freq/clksrc continues below and reprograms
 	 * here (or, while hibernating, updates only the cache
 	 * below for cs35l41_restore() to apply on wake).
@@ -3140,9 +2987,9 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 	/* R4.13-K1 numbering preserved: the six writes above preserve
 	 * bit16, so mask it to the build default here.  Early-return
 	 * paths above (freq/clksrc unchanged / hibernate STANDBY)
-	 * write nothing; the hw_params pll_force_apply() and restore
+	 * write nothing; the hw_params pll_bit16_apply() and restore
 	 * cover those cases. */
-	cs35l41_pll_force_apply(cs35l41);
+	cs35l41_pll_bit16_apply(cs35l41);
 
 	cs35l41->extclk_freq = freq;
 
@@ -3437,7 +3284,7 @@ static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 	 * Outside the classh block above: TB-J716F DT has no
 	 * cirrus,classh-internal-algo node, so classh_algo_enable
 	 * is false and an in-block write never executes here. */
-	cs35l41_pll_force_apply(cs35l41);
+	cs35l41_pll_bit16_apply(cs35l41);
 
 
 	return 0;
@@ -4002,7 +3849,7 @@ static int cs35l41_restore(struct cs35l41_private *cs35l41)
 		 * mask it to effective here so restore is
 		 * self-guaranteeing even if set_pdata above failed
 		 * early.  No-op when it already matches. */
-		cs35l41_pll_force_apply(cs35l41);
+		cs35l41_pll_bit16_apply(cs35l41);
 	}
 
 	if (cs35l41->reset_cache.asp_width >= 0) {

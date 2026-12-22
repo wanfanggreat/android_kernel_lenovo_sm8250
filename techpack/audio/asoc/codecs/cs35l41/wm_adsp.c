@@ -2615,28 +2615,6 @@ int wm_adsp_read_ctl(struct wm_adsp *dsp, const char *name, void *buf,
 
 	return wm_coeff_read_control(ctl, buf, len);
 }
-/* R4.5 P4 diagnostic: direct DSP RAM readback of CSPL_STATE /
- * CSPL_ERRORNO.  wm_adsp_read_ctl bypasses the coeff cache
- * (both controls are VOLATILE, so this is a bus read of the
- * firmware RAM image); values are valid only when the
- * printed ret is 0.  Sleepable contexts only (DAPM/work). */
-static void wm_adsp_diag_cspl(struct wm_adsp *dsp, const char *node)
-{
-	s32 state = 0, errorno = 0;
-	int state_ret, errorno_ret;
-
-	state_ret = wm_adsp_read_ctl(dsp, "CSPL_STATE", &state,
-			sizeof(s32));
-	errorno_ret = wm_adsp_read_ctl(dsp, "CSPL_ERRORNO",
-			&errorno, sizeof(s32));
-	adsp_info(dsp,
-		"CSPLDIAG node=%s cycle=%u state=0x%x(%d) errorno=0x%x(%d) "
-		"running=%d booted=%d fw=%d\n",
-		node, 0, be32_to_cpu(state), state_ret,
-		be32_to_cpu(errorno), errorno_ret,
-		dsp->running, dsp->booted, dsp->fw);
-}
-
 EXPORT_SYMBOL_GPL(wm_adsp_read_ctl);
 
 
@@ -3673,35 +3651,6 @@ err_mutex:
 	mutex_unlock(&dsp->pwr_lock);
 }
 
-static int wm_halo_set_rate_block(struct wm_adsp *dsp, unsigned int rate_base,
-				  unsigned int n_rates, const u8 *rate_cache)
-{
-	unsigned int addr = dsp->base + rate_base, val;
-	int ret, i;
-
-	mutex_lock(dsp->rate_lock);
-
-	for (i = 0; i < n_rates; ++i) {
-		val = rate_cache[i] << HALO_DSP_RATE_SHIFT;
-
-		ret = regmap_update_bits(dsp->regmap, addr + (i * 8),
-					 HALO_DSP_RATE_MASK, val);
-		if (ret) {
-			adsp_err(dsp, "Failed to set rate: %d\n", ret);
-			mutex_unlock(dsp->rate_lock);
-			return ret;
-		}
-
-		adsp_dbg(dsp, "Set rate %d to 0x%x\n", i, val);
-	}
-
-	udelay(300);
-
-	mutex_unlock(dsp->rate_lock);
-
-	return 0;
-}
-
 static int wm_halo_clear_stream_arb(struct wm_adsp *dsp)
 {
 	struct regmap *regmap = dsp->regmap;
@@ -3850,7 +3799,6 @@ static void wm_halo_boot_work(struct work_struct *work)
 		goto err;
 
 	dsp->booted = true;
-	wm_adsp_diag_cspl(dsp, "N1_fw_loaded");
 
 err:
 	mutex_unlock(&dsp->pwr_lock);
@@ -4223,12 +4171,9 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		ret = wm_coeff_sync_controls(dsp);
 		if (ret != 0)
 			goto err;
-		wm_adsp_diag_cspl(dsp, "N2_coeff_synced");
 
 		//wm_halo_apply_calibration(w);
 
-		wm_adsp_diag_cspl(dsp, "N3_rate_pre");
-		wm_adsp_diag_cspl(dsp, "N4_rate_after");
 		ret = wm_halo_clear_stream_arb(dsp);
 		if (ret != 0)
 			goto err;
@@ -4245,7 +4190,6 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		if (ret != 0)
 			goto err;
 
-		wm_adsp_diag_cspl(dsp, "N5_core_en_pre");
 		ret = regmap_update_bits(dsp->regmap,
 					 dsp->base + HALO_CCM_CORE_CONTROL,
 					 HALO_CORE_EN, HALO_CORE_EN);
@@ -4263,17 +4207,6 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		dsp->running = true;
 		adsp_info(dsp, "HALO core started (fw=%d, running=1)\n",
 			  dsp->fw);
-		wm_adsp_diag_cspl(dsp, "N6_core_started");
-		{
-			unsigned int ccm = 0;
-			int ccm_ret;
-
-			ccm_ret = regmap_read(dsp->regmap,
-				dsp->base + HALO_CCM_CORE_CONTROL, &ccm);
-			adsp_info(dsp,
-				"CSPLDIAG node=N6_core_en ccm=0x%x(%d)\n",
-				ccm, ccm_ret);
-		}
 
 		mutex_unlock(&dsp->pwr_lock);
 		break;
