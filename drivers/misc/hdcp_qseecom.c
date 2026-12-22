@@ -545,6 +545,7 @@ struct hdcp2_handle {
 	struct hdcp2_app_data app_data;
 	uint32_t tz_ctxhandle;
 	bool feature_supported;
+	bool feature_checked;
 	enum hdcp_state hdcp_state;
 	struct qseecom_handle *qseecom_handle;
 	struct qseecom_handle *hdcpsrm_qseecom_handle;
@@ -566,6 +567,7 @@ struct hdcp2_handle {
 struct hdcp1_handle {
 	struct qseecom_handle *qseecom_handle;
 	bool feature_supported;
+	bool feature_checked;
 	uint32_t device_type;
 	enum hdcp_state hdcp_state;
 	char *app_name;
@@ -871,10 +873,8 @@ bool hdcp2_feature_supported(void *data)
 		goto error;
 	}
 
-	if (handle->feature_supported) {
-		supported = true;
-		goto error;
-	}
+	if (handle->feature_checked)
+		return handle->feature_supported;
 
 	rc = hdcp2_app_load(handle);
 	if (!rc) {
@@ -884,6 +884,11 @@ bool hdcp2_feature_supported(void *data)
 			supported = true;
 		}
 		hdcp2_app_unload(handle);
+		/* Cache definitive outcome (app loaded, key verified
+		 * or rejected); a failed app load is not cached, so a
+		 * transient qseecom failure can still succeed later.
+		 */
+		handle->feature_checked = true;
 	}
 error:
 	return supported;
@@ -1611,10 +1616,8 @@ bool hdcp1_feature_supported(void *data)
 		goto error;
 	}
 
-	if (handle->feature_supported) {
-		supported = true;
-		goto error;
-	}
+	if (handle->feature_checked)
+		return handle->feature_supported;
 
 	rc = hdcp1_app_load(handle);
 	if (!rc && (handle->hdcp_state & HDCP_STATE_APP_LOADED)) {
@@ -1624,6 +1627,10 @@ bool hdcp1_feature_supported(void *data)
 			supported = true;
 		}
 		hdcp1_app_unload(handle);
+		/* Cache definitive outcome (app loaded, key verified
+		 * or rejected); a failed app load is not cached.
+		 */
+		handle->feature_checked = true;
 	}
 error:
 	return supported;
