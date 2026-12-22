@@ -6264,9 +6264,12 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * so wm_halo_apply_calibration() writes nothing by default
 	 * and cannot clobber firmware/HAL calibration.
 	 */
-	/* R4.5 H1: default keeps the R4.4 rate-prewrite behaviour;
-	 * HAL may clear this via the DSP Debug Rate Prewrite control. */
-	dsp->rate_prewrite = true;
+	/* R4.13-K1: default off. Stock writes the DSP RX/TX rates
+	 * once at probe (fs2 patch in cs35l41_dsp_init), not at every
+	 * POST_PMU; the DSP Debug Rate Prewrite control can still
+	 * re-enable the per-power-up prewrite experiment.
+	 */
+	dsp->rate_prewrite = false;
 	/* R4.11-P5: default off, matching stock cs35l41_dsp_load_ev
 	 * (audio_cirrus_cs35l41.ko 0x103b98), which has no pre-RESUME
 	 * DSP_VIRT1_MBOX_8 (AMP Enable) write; stock writes the cached
