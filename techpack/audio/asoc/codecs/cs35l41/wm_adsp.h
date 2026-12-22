@@ -231,15 +231,15 @@ struct wm_adsp {
 	 * (no running gate, download on the 0->1 edge even before
 	 * running, provided the firmware coeff controls exist). */
 	bool fs_running_gate;
-	/* R4.6 diagnostics switch, R4.9 default ON: 1 = run the
-	 * post-RESUME state poll described above (auto-capture on
-	 * the first boot with no userspace push); 0 = poll off. */
+	/* R4.6 diagnostics switch, R4.14-K1 default OFF: 1 = run the
+	 * post-RESUME state poll described above; 0 = poll off. */
 	bool state_poll;
-	/* R4.12-P5 diagnostics switch, default ON: 1 = enter the
-	 * runtime phase after the early window (runtime active iff
-	 * state_poll == 1 && this == 1, i.e. "DSP Debug Runtime
-	 * Poll"); 0 = early window only, exactly as pre-R4.11.
-	 * Enables A/B diagnosis of runtime-sampler interference. */
+	/* R4.12-P5 diagnostics switch, R4.14-K1 default OFF:
+	 * 1 = enter the runtime phase after the early window
+	 * (runtime active iff state_poll == 1 && this == 1, i.e.
+	 * "DSP Debug Runtime Poll"); 0 = early window only,
+	 * exactly as pre-R4.11.  Enables A/B diagnosis of
+	 * runtime-sampler interference. */
 	bool state_poll_runtime_poll;
 	/* R4.7 alignment switch: 1 = skip the legacy IRQ DC branch
 	 * actions for IRQ1_STATUS2 bit21 in cs35l41_irq (no

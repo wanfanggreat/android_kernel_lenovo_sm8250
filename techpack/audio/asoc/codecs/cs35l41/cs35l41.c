@@ -1468,9 +1468,10 @@ static int cs35l41_dsp_state_poll_put(struct snd_kcontrol *kcontrol,
 }
 
 /* R4.12-P5: runtime-phase gate only.  0 = early window only
- * (stops at window end as pre-R4.11); 1 (default) = runtime
- * active iff state_poll==1 && runtime_poll==1.  Never touches
- * the early window or the cancel pairing in dsp_load_ev. */
+ * (stops at window end as pre-R4.11); 1 = runtime active iff
+ * state_poll==1 && runtime_poll==1.  Both default 0
+ * (R4.14-K1).  Never touches the early window or the cancel
+ * pairing in dsp_load_ev. */
 static int cs35l41_dsp_runtime_poll_get(struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
 {

@@ -6285,17 +6285,14 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * Enable edge; HAL may clear this via the DSP Debug Fs Running
 	 * Gate control. */
 	dsp->fs_running_gate = true;
-	/* R4.9: state_poll defaults ON so the first POST_PMU of the
-	 * first boot is captured with no userspace push (the stock HAL
-	 * never writes this kcontrol); the CSPLPOLL worker is started
-	 * from cs35l41_dsp_load_ev on every RESUME when this is set.
-	 * It can still be cleared at runtime via DSP Debug State Poll. */
-	dsp->state_poll = true;
-	/* R4.12-P5: runtime_poll defaults ON (runtime follows
-	 * state_poll until explicitly cleared via DSP Debug
-	 * Runtime Poll; clearing it leaves the early window
-	 * byte-identical and stops at window end). */
-	dsp->state_poll_runtime_poll = true;
+	/* R4.14-K1: both diagnostic polls default OFF (stock has no
+	 * CSPLPOLL/CSPLRT traffic on a plain boot); enable explicitly
+	 * via the DSP Debug State Poll / DSP Debug Runtime Poll
+	 * kcontrols during test rounds.  state_poll gates the whole
+	 * CSPLPOLL cycle, runtime_poll only the post-window runtime
+	 * phase (runtime active iff both are set). */
+	dsp->state_poll = false;
+	dsp->state_poll_runtime_poll = false;
 	/* R4.7: dc_fix defaults off (R4.6 DC branch kept); HAL may set
 	 * this via the DSP Debug Dc Fix control. */
 	dsp->dc_fix = false;
