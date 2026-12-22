@@ -4373,7 +4373,11 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		/* Stock POST_PMD does not touch PLL_CLK_CTRL: the
 		 * forced PLL clock stays configured across stream
 		 * stop so the next RESUME is issued under the same
-		 * clock setup as this cycle's PAUSE. */
+		 * clock setup as this cycle's PAUSE.  extclk_freq
+		 * is likewise retained across PMD (R4.13-K1);
+		 * component_set_sysclk reprograms the PLL only on
+		 * an actual freq/clksrc change.
+		 */
 		regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
 				   CS35L41_GLOBAL_EN_MASK, 0);
 
@@ -4397,7 +4401,6 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
 						cs35l41_pdn_patch,
 						ARRAY_SIZE(cs35l41_pdn_patch));
-		cs35l41->extclk_freq = 0;
 		break;
 	default:
 		dev_err(cs35l41->dev, "Invalid event = 0x%x\n", event);
@@ -4795,11 +4798,12 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 	regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL, &val);
 	dev_info(cs35l41->dev, "%s: After 0x2c04 <= 0x%x\n", __func__, val);
 	/* R4.10 P4: guarantee bit16==effective even when
-	 * set_sysclk early-returned (extclk_freq cached from
-	 * bind; cycle>=2 re-programs).  No bus write when the
-	 * cached value already matches.  Skipped on the
-	 * hibernate-STANDBY early return above (part asleep;
-	 * restore applies on wake). */
+	 * set_sysclk skipped the PLL writes (freq/clksrc
+	 * unchanged since bind/previous stream).  No bus
+	 * write when the cached value already matches.
+	 * Skipped on the hibernate-STANDBY early return
+	 * above (part asleep; restore applies on wake).
+	 */
 	cs35l41_pll_force_apply(cs35l41);
 	cs35l41_pll_diag_log(cs35l41, "hw_params");
 
@@ -4898,17 +4902,12 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 {
 	struct cs35l41_private *cs35l41 =
 		snd_soc_component_get_drvdata(component);
-
-	if (cs35l41->extclk_freq) {
-		dev_info(
-			cs35l41->dev,
-			"%s: clock has beed configured, clk_id=%d, src=%d, freq=%d\n",
-			__func__, clk_id, source, freq);
-		return 0;
-	}
+	int prev_clksrc;
 
 	dev_info(cs35l41->dev, "%s: clk_id=%d, src=%d, freq=%d, dir=%d\n",
 		 __func__, clk_id, source, freq, dir);
+
+	prev_clksrc = cs35l41->clksrc;
 
 	switch (clk_id) {
 	case 0:
@@ -4940,6 +4939,24 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 	}
 
 	cs35l41->reset_cache.extclk_cfg = true;
+
+	/* R4.13-K1: skip the PLL writes when freq and clksrc are
+	 * unchanged. extclk_freq is retained across Main AMP
+	 * POST_PMD (stock does not clear its cached sclk there
+	 * either; PLL_CLK_CTRL is non-volatile and POST_PMD only
+	 * clears GLOBAL_EN), and hw_params still guarantees
+	 * PLL_FORCE_EN via cs35l41_pll_force_apply() afterwards.
+	 * A changed freq/clksrc continues below and reprograms
+	 * here (or, while hibernating, updates only the cache
+	 * below for cs35l41_restore() to apply on wake).
+	 */
+	if (cs35l41->extclk_freq == freq &&
+	    cs35l41->clksrc == prev_clksrc) {
+		dev_info(cs35l41->dev,
+			 "%s: clock already configured, clk_id=%d, src=%d, freq=%d\n",
+			 __func__, clk_id, source, freq);
+		return 0;
+	}
 
 	/* While hibernating only the clock cache is updated (stock
 	 * component_set_sysclk gates its PLL writes the same way);
@@ -4974,9 +4991,10 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 	 * 1 performs the identical R4.9 update_bits set.  The
 	 * six writes above preserve bit16, so this tail is the
 	 * only bit16-affecting step here.  Early-return paths
-	 * above (extclk_freq cached / hibernate STANDBY) write
-	 * nothing; the kcontrol put apply and restore cover
-	 * those cases. */
+	 * above (freq/clksrc unchanged / hibernate STANDBY)
+	 * write nothing; the kcontrol put apply, the hw_params
+	 * pll_force_apply() and restore cover those cases.
+	 */
 	cs35l41_pll_force_apply(cs35l41);
 
 	cs35l41->extclk_freq = freq;
