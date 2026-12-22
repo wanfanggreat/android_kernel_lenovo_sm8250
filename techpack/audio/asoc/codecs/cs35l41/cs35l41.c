@@ -4866,7 +4866,6 @@ static int cs35l41_get_clk_config(int freq)
 	return -EINVAL;
 }
 
-#if 0
 static const unsigned int cs35l41_src_rates[] = {
 	8000, 12000, 11025, 16000, 22050, 24000, 32000,
 	44100, 48000, 88200, 96000, 176400, 192000
@@ -4876,7 +4875,6 @@ static const struct snd_pcm_hw_constraint_list cs35l41_constraints = {
 	.count  = ARRAY_SIZE(cs35l41_src_rates),
 	.list   = cs35l41_src_rates,
 };
-#endif
 
 static int cs35l41_pcm_startup(struct snd_pcm_substream *substream,
 			       struct snd_soc_dai *dai)
@@ -4894,11 +4892,9 @@ static int cs35l41_pcm_startup(struct snd_pcm_substream *substream,
 #endif
 
 	//cs35l41_codec_set_sysclk(codec, 0, 0, 1536000, 0);
-#if 0
 	if (substream->runtime)
 		return snd_pcm_hw_constraint_list(substream->runtime, 0,
 				SNDRV_PCM_HW_PARAM_RATE, &cs35l41_constraints);
-#endif
 	pr_debug("---->CSPL: %s.\n", __func__);
 	return 0;
 }
