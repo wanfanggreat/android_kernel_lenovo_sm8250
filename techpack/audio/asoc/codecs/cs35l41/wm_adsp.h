@@ -115,57 +115,6 @@ struct wm_adsp {
 	bool cal_chksum_valid;
 	/* Set once any staged calibration value has been pushed. */
 	bool cal_pushed;
-	/* R4.5 H1 debug switch: 1 = legacy rate prewrite (default),
-	 * 0 = skip RX/TX rate prewrite in wm_halo_event. */
-	bool rate_prewrite;
-	/* R4.6 debug switch: 1 = pre-RESUME DSP_VIRT1_MBOX_8 write in
-	 * cs35l41_dsp_load_ev (default, R4.5 behaviour), 0 = skip it
-	 * (stock writes that mailbox only after the handshake). */
-	bool w1_prewrite;
-	/* R4.6 debug switch: 1 = send one stock-style CSPL_MBOX_CMD_NONE
-	 * handshake when cs35l41_cspl_wait_ready times out with a pure
-	 * timeout (no bus error during the waits); 0 = R4.5 (send
-	 * nothing, return the error). */
-	bool none_handshake;
-	/* R4.6 debug switch: 1 = fast-switch Enable edge downloads only
-	 * while dsp.running (default, R4.5/LOS24 behaviour); 0 = stock
-	 * (no running gate, download on the 0->1 edge even before
-	 * running, provided the firmware coeff controls exist). */
-	bool fs_running_gate;
-	/* R4.7 alignment switch: 1 = skip the legacy IRQ DC branch
-	 * actions for IRQ1_STATUS2 bit21 in cs35l41_irq (no
-	 * IRQ1_MASK2 write, no bit21 clear, no "DC current detected"
-	 * log; stock has no DC branch); 0 (default) = R4.6 behaviour. */
-	bool dc_fix;
-	/* R4.7 alignment switch, R4.8 build-default semantics:
-	 * 1 = include PLL_FORCE_EN (bit16) in the
-	 * component_set_sysclk PLL_CLK_CTRL writes; 0 = set_sysclk
-	 * never writes bit16.  Initial value is taken from the
-	 * build config CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT
-	 * (default y) in wm_halo_init(), and the probe/set_pdata
-	 * write is gated by that same build config -- so with a
-	 * default-y build bit16 is set from probe onward (R4.6
-	 * timing, incl. before a preload RESUME), while a
-	 * default-n build never writes bit16 at probe.  The
-	 * read-only "DSP Debug Pll Force Build" kcontrol exports
-	 * the build value. */
-	bool pll_force;
-	/* R4.10 P4: true once "DSP Debug Pll Force" has been
-	 * pushed; effective force = pll_force if pushed, else
-	 * the build default above.  See cs35l41_pll_force_apply()
-	 * in cs35l41.c. */
-	bool pll_force_pushed;
-	/* R4.7 diagnostics switch, R4.9 default ON: 1 = enable the
-	 * VIRT2 payload read at ACK in cs35l41_set_csplmboxcmd, the
-	 * async first-bit21 VIRT2 observation and the extra HALO
-	 * liveness reads in the state poll; 0 = no extra reads. */
-	bool virt2_read;
-	/* R4.10-P2 ready_mode: 1 = poll HALO_STATE==RUN (2) for up to
-	 * 15ms after CORE_EN and before RESUME; 0 (default) = R4.9
-	 * behaviour, no extra reads.  Controlled via DSP Debug
-	 * Ready Mode.
-	 */
-	bool ready_mode;
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;

@@ -104,71 +104,27 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 static int cs35l41_dai_set_sysclk(struct snd_soc_dai *dai, int clk_id,
 				  unsigned int freq, int dir);
 static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
-				   enum cs35l41_cspl_mboxcmd cmd, bool cold_start,
-				   bool allow_none);
+				   enum cs35l41_cspl_mboxcmd cmd);
 static int cs35l41_restore(struct cs35l41_private *cs35l41);
 static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41);
 static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41);
 
-/* R4.10 P4 PLL_FORCE_EN guarantee.  Effective force = runtime
- * kcontrol override when one has been pushed (DSP Debug Pll
- * Force put sets dsp.pll_force_pushed), otherwise the build
- * default CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT.  Every
- * site that can affect PLL_CLK_CTRL bit16 funnels through
- * cs35l41_pll_force_apply(), which masks bit16 to the
- * effective value (read-modify-write, other bits preserved)
- * in both hardware and regcache.  With effective 0 no site
- * ever sets bit16 (probe/set_pdata, set_sysclk, hw_params,
- * restore and the amp-reset regcache_sync replay all apply
- * or scrub to 0); with effective 1 the writes are identical
- * to the R4.9 baseline (update_bits set).  Stock/K81/Pixel/
- * upstream never write bit16 (stock final PLL_CLK_CTRL
- * 0x370 vs R4.9 0x10370 at 1.536 MHz/48 kHz). */
-static bool cs35l41_pll_force_effective(struct cs35l41_private *cs35l41)
-{
-	if (cs35l41->dsp.pll_force_pushed)
-		return cs35l41->dsp.pll_force;
-	return IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT);
-}
-
-static const char *cs35l41_pll_force_source(struct cs35l41_private *cs35l41)
-{
-	return cs35l41->dsp.pll_force_pushed ? "runtime" : "build";
-}
-
+/* PLL_FORCE_EN (bit16) is build-configured only.  Every site that
+ * can affect PLL_CLK_CTRL bit16 funnels through
+ * cs35l41_pll_force_apply(), which masks bit16 to the build
+ * default CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT (see
+ * techpack/audio/config/konaauto.conf + konaautoconf.h; default
+ * off, stock-aligned) in both hardware and regcache.  With the
+ * default off no site ever sets bit16.  component_set_sysclk()
+ * programs the PLL only on an actual freq/clksrc change; this
+ * helper then (and at probe, hw_params, restore and amp-reset
+ * replay) only masks bit16. */
 static int cs35l41_pll_force_apply(struct cs35l41_private *cs35l41)
 {
-	bool eff = cs35l41_pll_force_effective(cs35l41);
-
 	return regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 				  CS35L41_PLL_FORCE_EN_MASK,
-				  eff ? CS35L41_PLL_FORCE_EN_MASK : 0);
-}
-
-/* DSPINITDIAG-gated hardware readback (the same virt2_read gate
- * as every other DSPINITDIAG line): bypasses the regcache
- * (PLL_CLK_CTRL is non-volatile), so bit16 shown is the chip
- * state, not the cache.  Read-only; no ordering change. */
-static void cs35l41_pll_diag_log(struct cs35l41_private *cs35l41,
-				 const char *where)
-{
-	unsigned int pll = 0;
-	int ret;
-
-	if (!cs35l41->dsp.virt2_read)
-		return;
-	regcache_cache_bypass(cs35l41->regmap, true);
-	ret = regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL, &pll);
-	regcache_cache_bypass(cs35l41->regmap, false);
-	dev_info(cs35l41->dev,
-		 "DSPINITDIAG pll where=%s PLL_CLK_CTRL=0x%x(%d) bit16=%d effective=%d source=%s build=%d runtime=%d pushed=%d\n",
-		 where, pll, ret,
-		 (pll & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0,
-		 cs35l41_pll_force_effective(cs35l41) ? 1 : 0,
-		 cs35l41_pll_force_source(cs35l41),
-		 IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT) ? 1 : 0,
-		 cs35l41->dsp.pll_force ? 1 : 0,
-		 cs35l41->dsp.pll_force_pushed ? 1 : 0);
+				  IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT) ?
+				  CS35L41_PLL_FORCE_EN_MASK : 0);
 }
 
 static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
@@ -189,16 +145,6 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 		} else
 			cs35l41->dsp.booted = true;
 
-		/* R4.10-P3 startup_mode: event-order diagnostic
-		 * (DSPINITDIAG-style tag, always on like the existing
-		 * DSPINITDIAG lines; return code unchanged, always 0
-		 * here as before). */
-		dev_info(cs35l41->dev,
-			 "DAPMORDER widget=DSP1 Preloader event=PRE_PMU halo_booted=%d booted=%d running=%d startup_mode=%u pending_resume=%d cycle=%u ret=0\n",
-			 cs35l41->halo_booted, cs35l41->dsp.booted,
-			 cs35l41->dsp.running, cs35l41->dsp_startup_mode,
-			 cs35l41->cold_pending_resume ? 1 : 0,
-			 cs35l41->dsp_power_cycle);
 		return 0;
 	case SND_SOC_DAPM_PRE_PMD:
 		if (cs35l41->halo_booted == false) {
@@ -222,25 +168,10 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 			 * PRE_PMD clears dsp.running */
 			wm_halo_early_event(w, kcontrol, event);
 			wm_halo_event(w, kcontrol, event);
-			/* R4.10-P3 startup_mode: this is the full
-			 * PRE_PMD teardown (core stopped, booted/
-			 * running cleared by the calls above), so
-			 * any deferred cold RESUME is abandoned. */
-			cs35l41->cold_pending_resume = false;
 		} else {
 			dev_info(cs35l41->dev,
 				"DSP1 PRE_PMD: halo_booted, keeping firmware loaded\n");
 		}
-		/* R4.10-P3 startup_mode: event-order diagnostic
-		 * (see PRE_PMU note; return code unchanged).  In
-		 * the keep-loaded branch pending_resume survives
-		 * by design (warm retention). */
-		dev_info(cs35l41->dev,
-			 "DAPMORDER widget=DSP1 Preloader event=PRE_PMD halo_booted=%d booted=%d running=%d startup_mode=%u pending_resume=%d cycle=%u ret=0\n",
-			 cs35l41->halo_booted, cs35l41->dsp.booted,
-			 cs35l41->dsp.running, cs35l41->dsp_startup_mode,
-			 cs35l41->cold_pending_resume ? 1 : 0,
-			 cs35l41->dsp_power_cycle);
 	default:
 		return 0;
 	}
@@ -411,85 +342,6 @@ static void cs35l41_diag_vpbr(struct cs35l41_private *cs35l41,
 		cs35l41->fault_count, cs35l41->fault_last_code);
 }
 
-/* R4.10-P2 ready_mode */
-/*
- * HALO firmware-ready judgement (R4.10-P2), modelled on the
- * upstream HDA path (cs35l41_hda.c: cs_dsp_run() then
- * read_poll_timeout on HALO_STATE == HALO_STATE_CODE_RUN,
- * 1ms interval / 15ms timeout, be32 value).  Polls the real
- * HALO_STATE coeff control through wm_adsp_read_ctl() (direct
- * bus read via wm_coeff_read_control(), never the coeff
- * cache and never the dsp->running software flag) until it
- * reads RUN (2).  A read error aborts immediately with the
- * real error; a timeout returns -ETIMEDOUT.  Callers must
- * not send RESUME on either failure.  DAPM event context
- * only (may sleep); called from cs35l41_dsp_load_ev after
- * wm_halo_event() has set HALO_CORE_EN / dsp.running and
- * before cs35l41_set_csplmboxcmd(RESUME/REINIT).  This is
- * not equivalent to cs35l41_cspl_wait_ready() (which polls
- * CSPL_MBOX_STS/DSP_MBOX_2 for a start-legal 0..2) nor to
- * the post-RESUME state_poll worker, so no wait is duplicated.
- */
-#define CS35L41_READY_HALO_STATE_RUN	2
-#define CS35L41_READY_POLL_INTERVAL_US	1000
-#define CS35L41_READY_POLL_TIMEOUT_MS	15
-
-static int cs35l41_halo_ready_wait(struct cs35l41_private *cs35l41)
-{
-	s32 halo_state_be = 0;
-	unsigned int first_state = 0xFFFFFFFF;
-	unsigned int last_state = 0xFFFFFFFF;
-	unsigned int polls = 0;
-	bool have_sample = false;
-	ktime_t start_ts = ktime_get();
-	int ret = 0;
-
-	for (;;) {
-		long long elapsed_ms;
-
-		ret = wm_adsp_read_ctl(&cs35l41->dsp, "HALO_STATE",
-				&halo_state_be, sizeof(halo_state_be));
-		polls++;
-		if (ret) {
-			dev_err(cs35l41->dev,
-				"R4.10-P2 ready_mode=1 HALO_STATE read failed: ret=%d polls=%u first=%u last=%u have_sample=%d running=%d halo_booted=%d cycle=%u\n",
-				ret, polls, first_state, last_state,
-				have_sample ? 1 : 0,
-				cs35l41->dsp.running ? 1 : 0,
-				cs35l41->halo_booted ? 1 : 0,
-				cs35l41->dsp_power_cycle);
-			return ret;
-		}
-		if (!have_sample) {
-			first_state = be32_to_cpu(halo_state_be);
-			have_sample = true;
-		}
-		last_state = be32_to_cpu(halo_state_be);
-		elapsed_ms = (long long)ktime_to_ms(
-			ktime_sub(ktime_get(), start_ts));
-		if (last_state == CS35L41_READY_HALO_STATE_RUN) {
-			dev_info(cs35l41->dev,
-				"R4.10-P2 ready_mode=1 HALO_STATE RUN: first=%u last=%u elapsed_ms=%lld polls=%u running=%d halo_booted=%d cycle=%u\n",
-				first_state, last_state, elapsed_ms, polls,
-				cs35l41->dsp.running ? 1 : 0,
-				cs35l41->halo_booted ? 1 : 0,
-				cs35l41->dsp_power_cycle);
-			return 0;
-		}
-		if (elapsed_ms >= CS35L41_READY_POLL_TIMEOUT_MS) {
-			dev_err(cs35l41->dev,
-				"R4.10-P2 ready_mode=1 HALO_STATE timeout: first=%u last=%u elapsed_ms=%lld polls=%u running=%d halo_booted=%d cycle=%u ret=-ETIMEDOUT\n",
-				first_state, last_state, elapsed_ms, polls,
-				cs35l41->dsp.running ? 1 : 0,
-				cs35l41->halo_booted ? 1 : 0,
-				cs35l41->dsp_power_cycle);
-			return -ETIMEDOUT;
-		}
-		usleep_range(CS35L41_READY_POLL_INTERVAL_US,
-			     CS35L41_READY_POLL_INTERVAL_US + 100);
-	}
-}
-
 static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			       struct snd_kcontrol *kcontrol, int event)
 {
@@ -500,22 +352,12 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 	unsigned int fw_status = 0xFFFFFFFF;
 	unsigned int sts_polls = 0;
 	int wait_first_ret = 0;
-	bool cold_start = false;
 	enum cs35l41_cspl_mboxcmd mboxcmd;
 	int ret = 0;
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		cs35l41->dsp_power_cycle++;
-		cs35l41_pll_diag_log(cs35l41, "pre_core_en");
-		/* R4.10-P3 startup_mode: event-order diagnostic
-		 * entry snapshot (return codes unchanged below). */
-		dev_info(cs35l41->dev,
-			 "DAPMORDER widget=DSP1 event=POST_PMU entry halo_booted=%d booted=%d running=%d startup_mode=%u pending_resume=%d cycle=%u\n",
-			 cs35l41->halo_booted, cs35l41->dsp.booted,
-			 cs35l41->dsp.running, cs35l41->dsp_startup_mode,
-			 cs35l41->cold_pending_resume ? 1 : 0,
-			 cs35l41->dsp_power_cycle);
 		if (!cs35l41->halo_booted || !cs35l41->dsp.booted) {
 			ret = wm_halo_event(w, kcontrol, event);
 			if (ret) {
@@ -523,37 +365,12 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 					"wm_halo_event POST_PMU failed: %d (fw=%d)\n",
 					ret, cs35l41->dsp.fw);
 				cs35l41->halo_booted = false;
-				dev_info(cs35l41->dev,
-					 "DAPMORDER widget=DSP1 event=POST_PMU cold=1 wm_halo_event failed cycle=%u ret=%d\n",
-					 cs35l41->dsp_power_cycle, ret);
 				return ret;
 			}
 			cs35l41->halo_booted = true;
-			cold_start = true;
-			/* R4.10-P3 startup_mode: a fresh cold load
-			 * abandons any stale pending RESUME from a
-			 * previous life; mode 1/2 sets it again at
-			 * the send site below if applicable. */
-			cs35l41->cold_pending_resume = false;
 			dev_info(cs35l41->dev,
 				 "HALO booted (fw=%d, running=%d)\n",
 				 cs35l41->dsp.fw, cs35l41->dsp.running);
-			/* mixer_paths 在 PCM 打开前就写了 AMP Enable Switch，
-			 * 那时 DSP 还没起来，put 只缓存没写寄存器，这里补写。
-			 * R4.6: w1_prewrite=0 skips this pre-RESUME write
-			 * (stock writes MBOX_8 only in MainAMP POST_PMU,
-			 * after the mailbox handshake).  The MainAMP
-			 * POST_PMU write itself is untouched. */
-			if (cs35l41->amp_enable) {
-				if (cs35l41->dsp.w1_prewrite)
-					regmap_write(cs35l41->regmap,
-						     CS35L41_DSP_VIRT1_MBOX_8,
-						     cs35l41->amp_enable);
-				else
-					dev_info(cs35l41->dev,
-						"DSP debug w1_prewrite=0: skip pre-RESUME DSP_VIRT1_MBOX_8 write (amp_enable=%d)\n",
-						cs35l41->amp_enable);
-			}
 		}
 
 		/*
@@ -572,177 +389,18 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 		 * the next power cycle or the fault-IRQ amp reset path.
 		 */
 		if (cs35l41->dsp.running) {
-			/* R4.10-P2 ready_mode */
-			if (cs35l41->dsp.ready_mode) {
-				ret = cs35l41_halo_ready_wait(cs35l41);
-				if (ret) {
-					return ret;
-				}
-			}
 			cs35l41_diag_cspl(cs35l41, "N7_resume_pre");
 			ret = cs35l41_cspl_wait_ready(cs35l41, &fw_status,
 						      &sts_polls, &wait_first_ret);
 			if (ret) {
-				/*
-				 * R4.6 stock-faithful NONE probe: only a pure
-				 * timeout (ret == -ETIMEDOUT, i.e. the last bus
-				 * read succeeded, AND no bus error was recorded
-				 * at any point during the waits) earns exactly
-				 * one CSPL_MBOX_CMD_NONE handshake, after which
-				 * this cycle ends -- no same-cycle RESUME, and
-				 * the helper's return is never treated as
-				 * "ready" (stock passes any STS value for NONE).
-				 * halo_booted is not cleared.  Any recorded bus
-				 * error keeps the R4.5 behaviour: send nothing,
-				 * return the wait error.
-				 */
-				if (cs35l41->dsp.none_handshake &&
-				    ret == -ETIMEDOUT && wait_first_ret == 0) {
-					unsigned int raw_sts = 0xFFFFFFFF;
-					int raw_sts_ret;
-
-					ret = cs35l41_set_csplmboxcmd(cs35l41,
-						CSPL_MBOX_CMD_NONE, false, true);
-					raw_sts_ret = regmap_read(cs35l41->regmap,
-						CS35L41_CSPL_MBOX_STS, &raw_sts);
-					dev_info(cs35l41->dev,
-						"DSP debug none_handshake: wait timeout dsp_mbox_2_cspl_mbox_sts_0x13004=0x%x polls=%u first_ret=%d -> sent CSPL_MBOX_CMD_NONE ret=%d dsp_mbox_2_cspl_mbox_sts_0x13004_after=0x%x(%d) cycle=%u\n",
-						fw_status, sts_polls,
-						wait_first_ret, ret, raw_sts,
-						raw_sts_ret,
-						cs35l41->dsp_power_cycle);
-					/* R4.10-P3 startup_mode: event-order
-					 * diagnostic; ret unchanged.  Note
-					 * pending_resume is untouched here:
-					 * a wait_ready timeout means no
-					 * RESUME was sent this cycle. */
-					dev_info(cs35l41->dev,
-						 "DAPMORDER widget=DSP1 event=POST_PMU cold=%d wait_ready timeout none_handshake cycle=%u ret=%d pending_resume=%d\n",
-						 cold_start ? 1 : 0,
-						 cs35l41->dsp_power_cycle, ret,
-						 cs35l41->cold_pending_resume ? 1 : 0);
-					return ret;
-				}
 				dev_err(cs35l41->dev,
 					"CSPL status not ready (dsp_mbox_2_cspl_mbox_sts_0x13004_last=0x%x): %d\n",
 					fw_status, ret);
-				/* R4.10-P3 startup_mode: event-order
-				 * diagnostic; ret unchanged (see the
-				 * none_handshake note above). */
-				dev_info(cs35l41->dev,
-					 "DAPMORDER widget=DSP1 event=POST_PMU cold=%d wait_ready failed sts=0x%x polls=%u cycle=%u ret=%d pending_resume=%d\n",
-					 cold_start ? 1 : 0, fw_status, sts_polls,
-					 cs35l41->dsp_power_cycle, ret,
-					 cs35l41->cold_pending_resume ? 1 : 0);
 				return ret;
 			}
 			cs35l41->cspl_sts_last = fw_status;
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
-			cs35l41_pll_diag_log(cs35l41, "pre_resume");
-			/* R4.10-P3 startup_mode */
-			if (cold_start &&
-			    cs35l41->dsp_startup_mode == 1 &&
-			    mboxcmd == CSPL_MBOX_CMD_RESUME) {
-				/*
-				 * Mode 1 (defer cold RESUME; upstream
-				 * ASoC cs35l41_dsp_audio_ev shape: the
-				 * !running-at-entry cycle only runs
-				 * the core, RESUME belongs to a later
-				 * running-at-entry cycle): firmware
-				 * load + CORE_EN are already done
-				 * above; send nothing this cycle.
-				 * Main AMP POST_PMU still runs next
-				 * in DAPM order.  No state_poll: it
-				 * is anchored to a RESUME cmd that
-				 * was not sent.
-				 */
-				cs35l41->cold_pending_resume = true;
-				dev_info(cs35l41->dev,
-					 "DAPMORDER widget=DSP1 event=POST_PMU startup_mode=1 cold=1 defer RESUME sts=%u cmd=%d pending_resume=1 cycle=%u ret=0\n",
-					 fw_status, mboxcmd,
-					 cs35l41->dsp_power_cycle);
-				return 0;
-			}
-			/* R4.10-P3 startup_mode */
-			if (cold_start &&
-			    cs35l41->dsp_startup_mode == 2 &&
-			    mboxcmd == CSPL_MBOX_CMD_RESUME) {
-				/*
-				 * Mode 2 (PAUSE-first, Linux HDA
-				 * cs35l41_hda init pattern: run core,
-				 * wait HALO_RUN, check MBOX_STS, send
-				 * PAUSE; RESUME only at playback):
-				 * PROTOCOL-UNCONFIRMED for the Lenovo
-				 * CSPL firmware -- stock Lenovo sends
-				 * a single RESUME at load and never
-				 * PAUSE-first; R4.9 evidence only
-				 * shows PAUSE acked (bit21, STS still
-				 * 0xFFFFFFFF) after ERROR.  Behind
-				 * mode 2 only; default 0 is stock.
-				 * The PAUSE result below is
-				 * propagated unchanged; pending
-				 * stays set either way so the next
-				 * stream start retries the RESUME
-				 * under the CSPL_STATE gate.
-				 */
-				mboxcmd = CSPL_MBOX_CMD_PAUSE;
-				cs35l41->cold_pending_resume = true;
-				dev_info(cs35l41->dev,
-					 "DAPMORDER widget=DSP1 event=POST_PMU startup_mode=2 cold=1 PAUSE-first sts=%u cmd=%d pending_resume=1 cycle=%u\n",
-					 fw_status, mboxcmd,
-					 cs35l41->dsp_power_cycle);
-			} else if (!cold_start &&
-				   cs35l41->cold_pending_resume &&
-				   (cs35l41->dsp_startup_mode == 1 ||
-				    cs35l41->dsp_startup_mode == 2) &&
-				   mboxcmd == CSPL_MBOX_CMD_RESUME) {
-				/*
-				 * Playback-stage RESUME owed from a
-				 * mode 1/2 cold start: send it only
-				 * when CSPL_STATE reads RUNNING(0)
-				 * (CSPL_ST_RUNNING, the stock
-				 * fast-switch verify value).  A bus
-				 * error here is returned as-is; any
-				 * other state (ERROR=1 in R4.9) is
-				 * logged and not forced.  Pending
-				 * stays set on both failures so a
-				 * later cycle can retry after a
-				 * reset/recovery; it is cleared
-				 * below only on a successful send.
-				 */
-				s32 cspl_state = 0, cspl_errorno = 0;
-				int state_ret, errorno_ret;
-
-				state_ret = wm_adsp_read_ctl(&cs35l41->dsp,
-					"CSPL_STATE", &cspl_state,
-					sizeof(s32));
-				errorno_ret = wm_adsp_read_ctl(&cs35l41->dsp,
-					"CSPL_ERRORNO", &cspl_errorno,
-					sizeof(s32));
-				dev_info(cs35l41->dev,
-					 "DAPMORDER widget=DSP1 event=POST_PMU startup_mode=%u pending RESUME gate cspl_state=0x%x(%d) cspl_errorno=0x%x(%d) sts=%u cycle=%u\n",
-					 cs35l41->dsp_startup_mode,
-					 be32_to_cpu(cspl_state), state_ret,
-					 be32_to_cpu(cspl_errorno), errorno_ret,
-					 fw_status,
-					 cs35l41->dsp_power_cycle);
-				if (state_ret) {
-					return state_ret;
-				}
-				if (be32_to_cpu(cspl_state) !=
-				    CSPL_ST_RUNNING) {
-					dev_err(cs35l41->dev,
-						"DAPMORDER widget=DSP1 event=POST_PMU startup_mode=%u pending RESUME blocked cspl_state=0x%x errorno=0x%x cycle=%u ret=-ENOMSG\n",
-						cs35l41->dsp_startup_mode,
-						be32_to_cpu(cspl_state),
-						be32_to_cpu(cspl_errorno),
-						cs35l41->dsp_power_cycle);
-					return -ENOMSG;
-				}
-			}
-			/* R4.10-P3 startup_mode (end) */
-			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, cold_start,
-						      false);
+			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
 			dev_info(cs35l41->dev,
 				"CSPL mailbox start: dsp_mbox_2_cspl_mbox_sts_0x13004=%u cmd=%d ret=%d cycle=%u\n",
 				fw_status, mboxcmd, ret,
@@ -751,35 +409,9 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				dev_err(cs35l41->dev,
 					"CSPL mailbox start failed (dsp_mbox_2_cspl_mbox_sts_0x13004=%u cmd=%d): %d\n",
 					fw_status, mboxcmd, ret);
-				/* R4.10-P3 startup_mode: event-order
-				 * diagnostic; ret unchanged.  Pending
-				 * stays set on failure (mode 1 warm
-				 * RESUME / mode 2 cold PAUSE retry
-				 * next cycle under the gate). */
-				dev_info(cs35l41->dev,
-					 "DAPMORDER widget=DSP1 event=POST_PMU cold=%d mailbox start failed sts=%u cmd=%d startup_mode=%u pending_resume=%d cycle=%u ret=%d\n",
-					 cold_start ? 1 : 0, fw_status, mboxcmd,
-					 cs35l41->dsp_startup_mode,
-					 cs35l41->cold_pending_resume ? 1 : 0,
-					 cs35l41->dsp_power_cycle, ret);
 				return ret;
 			}
-			/* R4.10-P3 startup_mode: a successful
-			 * RESUME/REINIT send discharges the pending
-			 * playback-stage RESUME.  PAUSE (mode 2 cold
-			 * only in this function) deliberately does
-			 * not: the RESUME is still owed. */
-			if (mboxcmd != CSPL_MBOX_CMD_PAUSE)
-				cs35l41->cold_pending_resume = false;
 		}
-		/* R4.10-P3 startup_mode: event-order diagnostic;
-		 * ret unchanged (0 on this path). */
-		dev_info(cs35l41->dev,
-			 "DAPMORDER widget=DSP1 event=POST_PMU exit cold=%d running=%d startup_mode=%u pending_resume=%d cycle=%u ret=%d\n",
-			 cold_start ? 1 : 0, cs35l41->dsp.running,
-			 cs35l41->dsp_startup_mode,
-			 cs35l41->cold_pending_resume ? 1 : 0,
-			 cs35l41->dsp_power_cycle, ret);
 		return ret;
 	default:
 		return 0;
@@ -845,13 +477,6 @@ static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41)
 
 	regcache_cache_only(cs35l41->regmap, true);
 	cs35l41->hibernate_state = CS35L41_HIBERNATE_STANDBY;
-	/* R4.10-P3 startup_mode: hibernate entry is a full core
-	 * power-down (cache-only, HIBERNATE mailbox cmd above),
-	 * so a deferred cold RESUME does not survive it.  The
-	 * next POST_PMU after hibernate exit takes the stock
-	 * warm path.  (Hibernate is INCOMPATIBLE/disabled on
-	 * the TB-J716F DT; this is lifecycle hygiene only.) */
-	cs35l41->cold_pending_resume = false;
 
 	return 0;
 }
@@ -1152,384 +777,6 @@ static int cs35l41_halo_booted_put(struct snd_kcontrol *kcontrol,
 
 	cs35l41->halo_booted = ucontrol->value.integer.value[0];
 
-	return 0;
-}
-
-static int cs35l41_dsp_rate_prewrite_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.rate_prewrite ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_rate_prewrite_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.rate_prewrite = v;
-	dev_info(cs35l41->dev,
-		"DSP debug rate_prewrite=%ld (applies next DSP power-up)\n", v);
-	return 0;
-}
-
-static int cs35l41_dsp_resume_ack_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp_resume_ack_ms;
-
-	return 0;
-}
-
-static int cs35l41_dsp_resume_ack_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 5 && v != 20)
-		return -EINVAL;
-	cs35l41->dsp_resume_ack_ms = v;
-	dev_info(cs35l41->dev,
-		"DSP debug resume_ack_ms=%ld (applies next DSP power-up)\n", v);
-	return 0;
-}
-
-/* R4.10-P3 startup_mode */
-static int cs35l41_dsp_startup_mode_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp_startup_mode;
-
-	return 0;
-}
-
-/*
- * R4.10-P3 startup_mode: 0 = stock (exact pre-R4.10 Lenovo
- * flow, default), 1 = defer cold RESUME to the next stream
- * start, 2 = PAUSE-first on cold (PROTOCOL-UNCONFIRMED for
- * Lenovo CSPL firmware, see the send-site comment in
- * cs35l41_dsp_load_ev).  Changing the mode abandons any
- * pending deferred RESUME (cleared + logged below) so a
- * stale pending flag can never gate a later stock cycle;
- * the next cold load under the new mode re-arms it.
- */
-static int cs35l41_dsp_startup_mode_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-	bool was_pending = cs35l41->cold_pending_resume;
-
-	if (v < 0 || v > 2)
-		return -EINVAL;
-	cs35l41->dsp_startup_mode = v;
-	cs35l41->cold_pending_resume = false;
-	dev_info(cs35l41->dev,
-		 "DSP debug startup_mode=%ld (applies next DSP power-up) pending_resume_cleared=%d\n",
-		 v, was_pending ? 1 : 0);
-	return 0;
-}
-
-/* R4.13-K2: "DSP Debug Startup Order" kept as an inert node for
- * exp-tool compatibility after removing the R4.12-P4 sequencer.
- * Get always returns 0 (natural order); put accepts 0 and
- * rejects 1..3. Stores no state.
- */
-static bool cs35l41_startup_order_warned;
-
-static int cs35l41_dsp_startup_order_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	ucontrol->value.integer.value[0] = 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_startup_order_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v == 0)
-		return 0;
-	if (!cs35l41_startup_order_warned) {
-		cs35l41_startup_order_warned = true;
-		dev_warn(cs35l41->dev,
-			 "startup order control removed; natural order only\n");
-	}
-	return -EINVAL;
-}
-
-static int cs35l41_dsp_w1_prewrite_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.w1_prewrite ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_w1_prewrite_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.w1_prewrite = v;
-	dev_info(cs35l41->dev,
-		"DSP debug w1_prewrite=%ld (applies next DSP power-up)\n", v);
-	return 0;
-}
-
-static int cs35l41_dsp_none_handshake_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.none_handshake ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_none_handshake_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.none_handshake = v;
-	dev_info(cs35l41->dev,
-		"DSP debug none_handshake=%ld (applies next DSP power-up)\n", v);
-	return 0;
-}
-
-static int cs35l41_dsp_fs_running_gate_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.fs_running_gate ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_fs_running_gate_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.fs_running_gate = v;
-	dev_info(cs35l41->dev,
-		"DSP debug fs_running_gate=%ld (applies next DSP power-up)\n", v);
-	return 0;
-}
-
-
-
-static int cs35l41_dsp_dc_fix_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.dc_fix ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_dc_fix_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.dc_fix = v;
-	dev_info(cs35l41->dev,
-		"DSP debug dc_fix=%ld (applies next IRQ1_STATUS2 bit21)\n", v);
-	return 0;
-}
-
-static int cs35l41_dsp_pll_force_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.pll_force ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_pll_force_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-	int ret;
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.pll_force = v;
-	cs35l41->dsp.pll_force_pushed = true;
-	/* Apply immediately (not only at the next set_sysclk):
-	 * machine-init set_sysclk already ran at bind and its
-	 * extclk_freq!=0 early-return makes hw_params a no-op in
-	 * cycle 1, and the HAL-init preload RESUME runs before
-	 * any hw_params at all.  Immediate apply (cache+HW via
-	 * the helper; cache-only while hibernating, re-applied
-	 * by restore on wake) makes the pushed value effective
-	 * before the first stream/preload.  Push while idle. */
-	ret = cs35l41_pll_force_apply(cs35l41);
-	dev_info(cs35l41->dev,
-		"DSP debug pll_force=%ld source=runtime applied=%d (immediate + every PLL programming site)\n",
-		v, ret);
-	return ret;
-}
-
-/* R4.8: read-only build-variant export.  Returns the
- * compile-time CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT value
- * (independent of the writable DSP Debug Pll Force kcontrol;
- * this entry's put is the read-only cs35l41_status_put,
- * -EPERM), so experiment tooling can report which
- * PLL_FORCE_EN variant a build is without inferring it from
- * register state. */
-static int cs35l41_dsp_pll_force_build_get(struct snd_kcontrol *kcontrol,
-					   struct snd_ctl_elem_value *ucontrol)
-{
-	ucontrol->value.integer.value[0] =
-		IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT) ? 1 : 0;
-	return 0;
-}
-
-static int cs35l41_dsp_virt2_read_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.virt2_read ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_virt2_read_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.virt2_read = v;
-	dev_info(cs35l41->dev,
-		"DSP debug virt2_read=%ld (VIRT2 payload + late observation + HALO liveness reads)\n", v);
-	return 0;
-}
-
-/* R4.10-P2 ready_mode */
-static int cs35l41_dsp_ready_mode_get(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.ready_mode ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_ready_mode_put(struct snd_kcontrol *kcontrol,
-			struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.ready_mode = v;
-	dev_info(cs35l41->dev,
-		"DSP debug ready_mode=%ld (applies next DSP power-up)\n", v);
 	return 0;
 }
 
@@ -1936,11 +1183,6 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 		member->dsp.booted = false;
 		member->dsp.running = false;
 		member->cspl_sts_last = -1;
-		/* R4.10-P3 startup_mode: amp reset reloads the
-		 * firmware on the next DSP1 power-up, so any
-		 * deferred cold RESUME is abandoned (all group
-		 * members, like the state cleared above). */
-		member->cold_pending_resume = false;
 
 		if (reset_gpio) {
 			regcache_cache_only(member->regmap, true);
@@ -2152,10 +1394,9 @@ static int cs35l41_do_fast_switch(struct cs35l41_private *cs35l41)
 		 * continue to CSPL_COMMAND.  fast_switch_en stays cached
 		 * by the caller like stock, but the failure is logged. */
 		dev_err(cs35l41->dev,
-			"fast-switch UPDATE_PARAMS_CONFIG write failed: file=%s idx=%u len=%d ret=%d running=%d fs_running_gate=%d\n",
+			"fast-switch UPDATE_PARAMS_CONFIG write failed: file=%s idx=%u len=%d ret=%d running=%d\n",
 			fw_name, cs35l41->fast_switch_file_idx, data_ctl_len,
-			upd_ret, cs35l41->dsp.running,
-			cs35l41->dsp.fs_running_gate ? 1 : 0);
+			upd_ret, cs35l41->dsp.running);
 		ret = upd_ret;
 		goto exit;
 	}
@@ -2175,10 +1416,9 @@ static int cs35l41_do_fast_switch(struct cs35l41_private *cs35l41)
 				    sizeof(s32));
 	if (cmd_ret) {
 		dev_err(cs35l41->dev,
-			"fast-switch CSPL_COMMAND write failed: file=%s idx=%u ret=%d running=%d fs_running_gate=%d\n",
+			"fast-switch CSPL_COMMAND write failed: file=%s idx=%u ret=%d running=%d\n",
 			fw_name, cs35l41->fast_switch_file_idx, cmd_ret,
-			cs35l41->dsp.running,
-			cs35l41->dsp.fs_running_gate ? 1 : 0);
+			cs35l41->dsp.running);
 		ret = cmd_ret;
 		goto exit;
 	}
@@ -2232,42 +1472,21 @@ static int cs35l41_fast_switch_en_put(struct snd_kcontrol *kcontrol,
 	bool gate_open;
 	int ret = 0;
 
-	/*
-	 * Stock cs35l41_fast_switch_en_put downloads the currently
+	/* Stock cs35l41_fast_switch_en_put downloads the currently
 	 * selected delta file on a 0 -> non-0 transition.  LOS24
-	 * added a gate on dsp.running so enabling fast-switch while
-	 * in ASP mode (no DSP controls loaded) only caches the flag.
-	 * R4.6: fs_running_gate=0 removes that condition (stock has
-	 * no running gate) so the edge downloads even before running;
-	 * the download then proceeds only when the firmware coeff
-	 * controls actually exist, proven inside
-	 * cs35l41_do_fast_switch() by the checked
-	 * wm_adsp_write_ctl() returns (a missing control fails the
-	 * UPDATE_PARAMS_CONFIG write and is dev_err-logged there;
-	 * fast_switch_en still caches the value like stock).
-	 * fs_running_gate=1 (default) is the R4.5 behaviour.
-	 */
-	gate_open = cs35l41->dsp.fs_running_gate ? cs35l41->dsp.running : true;
+	 * gates the edge on dsp.running so enabling fast-switch while
+	 * in ASP mode (no DSP controls loaded) only caches the flag;
+	 * genuinely missing firmware controls then fail loudly inside
+	 * cs35l41_do_fast_switch(). */
+	gate_open = cs35l41->dsp.running;
 	if (en && !cs35l41->fast_switch_en && gate_open) {
-		if (!cs35l41->dsp.fs_running_gate && !cs35l41->dsp.running)
-			dev_info(cs35l41->dev,
-				"DSP debug fs_running_gate=0: fast-switch Enable edge before DSP running (file_idx=%u)\n",
-				cs35l41->fast_switch_file_idx);
 		cs35l41->fast_switch_en = en;
 		ret = cs35l41_do_fast_switch(cs35l41);
-		if (cs35l41->dsp.virt2_read)
-			dev_info(cs35l41->dev,
-				 "DSPINITDIAG FastEnable en=%d file_idx=%u ret=%d\n",
-				 en, cs35l41->fast_switch_file_idx, ret);
 		return ret;
 	}
 
 	cs35l41->fast_switch_en = en;
 
-	if (cs35l41->dsp.virt2_read)
-		dev_info(cs35l41->dev,
-			 "DSPINITDIAG FastEnable en=%d file_idx=%u ret=0\n",
-			 en, cs35l41->fast_switch_file_idx);
 	return 0;
 }
 
@@ -2286,9 +1505,6 @@ static int cs35l41_fast_switch_file_put(struct snd_kcontrol *kcontrol,
 
 	if (i >= soc_enum->items) {
 		dev_err(cs35l41->dev, "Invalid mixer input (%u)\n", i);
-		if (cs35l41->dsp.virt2_read)
-			dev_info(cs35l41->dev,
-				 "DSPINITDIAG FastFile req=%u ret=-EINVAL\n", i);
 		return -EINVAL;
 	}
 	if ((i != cs35l41->fast_switch_file_idx) && cs35l41->fast_switch_en) {
@@ -2304,11 +1520,6 @@ static int cs35l41_fast_switch_file_put(struct snd_kcontrol *kcontrol,
 
 	cs35l41->fast_switch_file_idx = i;
 
-	if (cs35l41->dsp.virt2_read)
-		dev_info(cs35l41->dev,
-			 "DSPINITDIAG FastFile req=%u idx=%u en=%d do_ret=%d ret=0\n",
-			 i, cs35l41->fast_switch_file_idx,
-			 cs35l41->fast_switch_en, ret);
 	return 0;
 }
 
@@ -2463,8 +1674,7 @@ static bool cs35l41_is_csplmboxsts_correct(enum cs35l41_cspl_mboxcmd cmd,
 }
 
 static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
-					enum cs35l41_cspl_mboxcmd cmd, bool cold_start,
-					bool allow_none)
+					enum cs35l41_cspl_mboxcmd cmd)
 {
 	int ret = 0;
 	int first_ret = 0;
@@ -2482,24 +1692,15 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 	unsigned int ack_polls_max;
 	unsigned int ack_polls = 0;
 	unsigned int ack_at = 0;
-	ktime_t ack_poll_start_ts = ktime_set(0, 0);
 
-	/* R4.5 H2: only a cold-start RESUME (firmware CORE_EN ran in
-	 * this same dsp_load_ev cycle) may use the extended ACK
-	 * budget; everything else keeps the stock 5-poll window. */
-	ack_polls_max = (cold_start &&
-		cs35l41->dsp_resume_ack_ms == 20) ? 20 : 5;
+	/* Stock 5-poll ACK window (1 ms polls). */
+	ack_polls_max = 5;
 
 	/* Refuse unknown commands without touching the bus; callers
-	 * only ever pass PAUSE/RESUME/REINIT/STOP_PRE_REINIT, plus the
-	 * single R4.6 none_handshake probe in cs35l41_dsp_load_ev,
-	 * which passes allow_none for CSPL_MBOX_CMD_NONE only.  For
-	 * cmd NONE the stock verify switch passes any STS value, so
-	 * a 0 return from this helper is never treated as "ready". */
+	 * only ever pass PAUSE/RESUME/REINIT/STOP_PRE_REINIT. */
 	if (cmd != CSPL_MBOX_CMD_PAUSE && cmd != CSPL_MBOX_CMD_RESUME &&
 		cmd != CSPL_MBOX_CMD_REINIT &&
-		cmd != CSPL_MBOX_CMD_STOP_PRE_REINIT &&
-		!(allow_none && cmd == CSPL_MBOX_CMD_NONE)) {
+		cmd != CSPL_MBOX_CMD_STOP_PRE_REINIT) {
 		dev_err(cs35l41->dev, "Invalid CSPL mailbox cmd %d\n", cmd);
 		return -EINVAL;
 	}
@@ -2538,7 +1739,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			cmd, cmd_ret);
 	} else {
 		/* Poll for DSP ACK */
-		ack_poll_start_ts = ktime_get();
 		for (i = 0; i < ack_polls_max; i++) {
 			ack_polls++;
 			usleep_range(1000, 1010);
@@ -2553,40 +1753,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 				dev_dbg(cs35l41->dev,
 					"%u: Received ACK in EINT for mbox cmd (%d)\n",
 					i, cmd);
-				/* R4.7 virt2_read: at the first bit21,
-				 * read the VIRT2 payload and DSP_MBOX_1
-				 * once and log them, before the existing
-				 * W1C clear below.  Both are data registers
-				 * (readable+volatile; R4.7 P2 proved reads
-				 * have no side effect -- never write any
-				 * STATUS register here).  DSP_MBOX_1 is
-				 * 0x13000; CS35L41_CSPL_MBOX_STS (the poll
-				 * register below) is DSP_MBOX_2 at 0x13004. */
-				if (cs35l41->dsp.virt2_read) {
-					unsigned int virt2_payload = 0;
-					unsigned int mbox1_val = 0;
-					int virt2_payload_ret, mbox1_ret;
-					long long ack_ms;
-
-					virt2_payload_ret = regmap_read(cs35l41->regmap,
-						CS35L41_DSP_VIRT2_MBOX_1,
-						&virt2_payload);
-					mbox1_ret = regmap_read(cs35l41->regmap,
-						CS35L41_DSP_MBOX_1, &mbox1_val);
-					ack_ms = (long long)ktime_to_ms(
-						ktime_sub(ktime_get(),
-							  ack_poll_start_ts));
-					/* R4.10-P1: mbox1_val is a
-					 * DSP_MBOX_1 (0x13000) read, not the
-					 * CSPL mailbox status (DSP_MBOX_2,
-					 * 0x13004, read only below); each
-					 * value carries its read ret. */
-					dev_info(cs35l41->dev,
-						"VIRT2DIAG cmd=%d dsp_virt2_mbox_1_0x13040=0x%08x(%d) dsp_mbox_1_0x13000=0x%08x(%d) ack_ms=%d\n",
-						cmd, virt2_payload,
-						virt2_payload_ret, mbox1_val,
-						mbox1_ret, (int)ack_ms);
-				}
 				regmap_write(cs35l41->regmap,
 						CS35L41_IRQ1_STATUS2,
 						1 << CS35L41_CSPL_MBOX_CMD_FW_SHIFT);
@@ -2909,44 +2075,6 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 		       cs35l41_fast_switch_en_get, cs35l41_fast_switch_en_put),
 	SOC_SINGLE_EXT("Firmware Reload Tuning", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_reload_tuning_get, cs35l41_reload_tuning_put),
-		SOC_SINGLE_EXT("DSP Debug Rate Prewrite", SND_SOC_NOPM, 0, 1, 0,
-			cs35l41_dsp_rate_prewrite_get,
-			cs35l41_dsp_rate_prewrite_put),
-			SOC_SINGLE_EXT("DSP Debug Resume Ack Ms", SND_SOC_NOPM, 0, 20, 0,
-				cs35l41_dsp_resume_ack_get,
-				cs35l41_dsp_resume_ack_put),
-			/* R4.10-P3 startup_mode */
-			SOC_SINGLE_EXT("DSP Debug Startup Mode", SND_SOC_NOPM, 0, 2, 0,
-				cs35l41_dsp_startup_mode_get,
-				cs35l41_dsp_startup_mode_put),
-			/* R4.13-K2 inert (sequencer removed); always reads 0 */
-			SOC_SINGLE_EXT("DSP Debug Startup Order", SND_SOC_NOPM, 0, 3, 0,
-				cs35l41_dsp_startup_order_get,
-				cs35l41_dsp_startup_order_put),
-			SOC_SINGLE_EXT("DSP Debug W1 Prewrite", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_w1_prewrite_get,
-				cs35l41_dsp_w1_prewrite_put),
-			SOC_SINGLE_EXT("DSP Debug None Handshake", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_none_handshake_get,
-				cs35l41_dsp_none_handshake_put),
-			SOC_SINGLE_EXT("DSP Debug Fs Running Gate", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_fs_running_gate_get,
-				cs35l41_dsp_fs_running_gate_put),
-			SOC_SINGLE_EXT("DSP Debug Dc Fix", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_dc_fix_get,
-				cs35l41_dsp_dc_fix_put),
-			SOC_SINGLE_EXT("DSP Debug Pll Force", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_pll_force_get,
-				cs35l41_dsp_pll_force_put),
-			SOC_SINGLE_EXT("DSP Debug Pll Force Build", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_pll_force_build_get,
-				cs35l41_status_put),
-			SOC_SINGLE_EXT("DSP Debug Virt2 Read", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_virt2_read_get,
-				cs35l41_dsp_virt2_read_put),
-			SOC_SINGLE_EXT("DSP Debug Ready Mode", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_ready_mode_get,
-				cs35l41_dsp_ready_mode_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
@@ -3265,14 +2393,7 @@ static irqreturn_t cs35l41_irq(int irq, void *data)
 				   CS35L41_OTP_BOOT_DONE);
 	}
 
-	/* R4.7 dc_fix=1: skip the whole legacy DC branch for bit21
-	 * (no IRQ1_MASK2 write, no bit21 clear, no "DC current
-	 * detected" log; stock has no DC branch and never consumes
-	 * bit21 here).  VPBR handling above, the fault recorder and
-	 * all other IRQ handling are unchanged, and no MASK register
-	 * is touched by the switch itself. */
-	if ((status[1] & (1 << CS35L41_DSP_VIRT2_MBOX_SHIFT)) &&
-	    !cs35l41->dsp.dc_fix) {
+	if ((status[1] & (1 << CS35L41_DSP_VIRT2_MBOX_SHIFT))) {
 		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK2, 0xFFFFFFFF);
 		regmap_write(cs35l41->regmap, CS35L41_IRQ1_STATUS2,
 			     1 << CS35L41_DSP_VIRT2_MBOX_SHIFT);
@@ -3366,9 +2487,6 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
 					CS35L41_GLOBAL_EN_MASK,
 					1 << CS35L41_GLOBAL_EN_SHIFT);
-		/* R4.10 P4 readback only: GLOBAL_EN write/order above
-		 * and below unchanged. */
-		cs35l41_pll_diag_log(cs35l41, "post_global_en");
 		regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
 				   1 << CS35L41_AMP_MUTE_SHIFT, 0);
 					cs35l41_diag_vpbr(cs35l41, "post_global_en");
@@ -3399,7 +2517,7 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 			}
 			/* POST_PMD is never a cold start: stock 5-poll ACK window. */
 			cs35l41_diag_cspl(cs35l41, "N10a_pre_pause");
-			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, false, false);
+			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
 			/* Consume reload_tuning only on success so a
 			 * failed STOP_PRE_REINIT keeps its intent for
 			 * the next cycle instead of degrading to PAUSE. */
@@ -3449,18 +2567,6 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		ret = -EINVAL;
 	}
 
-	/* R4.10-P3 startup_mode: event-order diagnostic exit
-	 * log (paired with the "%s: event = %d" entry log;
-	 * ret unchanged -- in particular a POST_PMD PAUSE/
-	 * STOP_PRE_REINIT failure still propagates exactly
-	 * as before, and GLOBAL_EN/extclk handling above is
-	 * already done regardless of that ret). */
-	dev_info(cs35l41->dev,
-		 "DAPMORDER widget=Main AMP event=%d mboxcmd=%d halo_booted=%d running=%d startup_mode=%u pending_resume=%d cycle=%u ret=%d\n",
-		 event, mboxcmd, cs35l41->halo_booted,
-		 cs35l41->dsp.running, cs35l41->dsp_startup_mode,
-		 cs35l41->cold_pending_resume ? 1 : 0,
-		 cs35l41->dsp_power_cycle, ret);
 	return ret;
 }
 
@@ -3849,7 +2955,7 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 	}
 	regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL, &val);
 	dev_info(cs35l41->dev, "%s: After 0x2c04 <= 0x%x\n", __func__, val);
-	/* R4.10 P4: guarantee bit16==effective even when
+	/* R4.10 P4: guarantee bit16 matches the build default even when
 	 * set_sysclk skipped the PLL writes (freq/clksrc
 	 * unchanged since bind/previous stream).  No bus
 	 * write when the cached value already matches.
@@ -3857,7 +2963,6 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
 	 * above (part asleep; restore applies on wake).
 	 */
 	cs35l41_pll_force_apply(cs35l41);
-	cs35l41_pll_diag_log(cs35l41, "hw_params");
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		regmap_update_bits(cs35l41->regmap, CS35L41_SP_FORMAT,
@@ -4032,17 +3137,11 @@ static int cs35l41_component_set_sysclk(struct snd_soc_component *component,
 	regmap_update_bits(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
 			   CS35L41_PLL_CLK_EN_MASK,
 			   1 << CS35L41_PLL_CLK_EN_SHIFT);
-	/* R4.10 P4: mask bit16 to the effective force (runtime
-	 * override if pushed, else build default) through the
-	 * single helper.  Effective 0 now actively clears a
-	 * previously set bit16 instead of leaving it; effective
-	 * 1 performs the identical R4.9 update_bits set.  The
-	 * six writes above preserve bit16, so this tail is the
-	 * only bit16-affecting step here.  Early-return paths
-	 * above (freq/clksrc unchanged / hibernate STANDBY)
-	 * write nothing; the kcontrol put apply, the hw_params
-	 * pll_force_apply() and restore cover those cases.
-	 */
+	/* R4.13-K1 numbering preserved: the six writes above preserve
+	 * bit16, so mask it to the build default here.  Early-return
+	 * paths above (freq/clksrc unchanged / hibernate STANDBY)
+	 * write nothing; the hw_params pll_force_apply() and restore
+	 * cover those cases. */
 	cs35l41_pll_force_apply(cs35l41);
 
 	cs35l41->extclk_freq = freq;
@@ -4332,40 +3431,14 @@ static int cs35l41_set_pdata(struct cs35l41_private *cs35l41)
 		 * after the block below (see there). */
 	}
 
-	/* R4.10 P4: mask bit16 to the effective force through the
-	 * single helper (runtime override if pushed, else build
-	 * default CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT).  This
-	 * site runs at component probe and on every restore(), so
-	 * effective 0 guarantees probe bit16==0 (actively cleared
-	 * in HW+cache, not merely never set) and effective 1
-	 * reproduces the R4.9 probe write.  Outside the classh
-	 * block above: TB-J716F DT has no
+	/* Mask bit16 to the build default through the single helper.
+	 * This site runs at component probe and on every restore(),
+	 * so default off guarantees probe bit16==0 in HW+cache.
+	 * Outside the classh block above: TB-J716F DT has no
 	 * cirrus,classh-internal-algo node, so classh_algo_enable
 	 * is false and an in-block write never executes here. */
 	cs35l41_pll_force_apply(cs35l41);
 
-	/* R4.8: hardware readback (cache bypass: PLL_CLK_CTRL is
-	 * non-volatile, so a plain regmap_read would return the
-	 * cache, not the chip).  Logged on every set_pdata call
-	 * (probe + restore) so the build value is visible next to
-	 * the actual bit16 state in dmesg. */
-	{
-		unsigned int pll_ctrl = 0;
-		int pll_ret;
-
-		regcache_cache_bypass(cs35l41->regmap, true);
-		pll_ret = regmap_read(cs35l41->regmap, CS35L41_PLL_CLK_CTRL,
-				      &pll_ctrl);
-		regcache_cache_bypass(cs35l41->regmap, false);
-		dev_info(cs35l41->dev,
-			 "cs35l41 PLL_FORCE_EN build_default=%d pll_force(sw)=%d effective=%d source=%s PLL_CLK_CTRL=0x%x(%d) bit16=%d\n",
-			 IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT) ? 1 : 0,
-			 cs35l41->dsp.pll_force ? 1 : 0,
-			 cs35l41_pll_force_effective(cs35l41) ? 1 : 0,
-			 cs35l41_pll_force_source(cs35l41),
-			 pll_ctrl, pll_ret,
-			 (pll_ctrl & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0);
-	}
 
 	return 0;
 }
@@ -5110,11 +4183,6 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	cs35l41->hibernate_state = CS35L41_HIBERNATE_INCOMPATIBLE;
 	cs35l41->hibernate_force_wake = false;
 	cs35l41->cspl_sts_last = -1;
-	cs35l41->dsp_resume_ack_ms = 5;
-	/* R4.10-P3 startup_mode: default 0 = exact stock
-	 * Lenovo flow (cold RESUME in the same DSP1 POST_PMU). */
-	cs35l41->dsp_startup_mode = 0;
-	cs35l41->cold_pending_resume = false;
 	/* -1 sentinels for the restore() guards (stock inits these
 	 * to -1 for B2; unify for all revisions so restore() never
 	 * programs an unset cached field).
@@ -5340,9 +4408,6 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	/* Register last, after successful probe, for shared-reset grouping. */
 	cs35l41_reset_register(cs35l41);
 
-	/* R4.10 P4 probe-end readback (DSPINITDIAG-gated inside;
-	 * machine-init set_sysclk at bind re-applies after this). */
-	cs35l41_pll_diag_log(cs35l41, "probe_end");
 
 	return 0;
 

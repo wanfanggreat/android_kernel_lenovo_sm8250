@@ -969,12 +969,6 @@ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
 	int ret = 0;
 
 	if (ucontrol->value.enumerated.item[0] == dsp[e->shift_l].fw) {
-		if (dsp[e->shift_l].virt2_read)
-			dev_info(dsp[e->shift_l].dev,
-				 "DSPINITDIAG fw_put ctl=%s req=%u cur=%d ret=0\n",
-				 kcontrol->id.name,
-				 ucontrol->value.enumerated.item[0],
-				 dsp[e->shift_l].fw);
 		return 0;
 	}
 
@@ -986,12 +980,6 @@ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
 	 */
 	if (ucontrol->value.enumerated.item[0] >=
 	    dsp[e->shift_l].num_firmwares) {
-		if (dsp[e->shift_l].virt2_read)
-			dev_info(dsp[e->shift_l].dev,
-				 "DSPINITDIAG fw_put ctl=%s req=%u cur=%d ret=-EINVAL\n",
-				 kcontrol->id.name,
-				 ucontrol->value.enumerated.item[0],
-				 dsp[e->shift_l].fw);
 		return -EINVAL;
 	}
 
@@ -1004,12 +992,6 @@ int wm_adsp_fw_put(struct snd_kcontrol *kcontrol,
 
 	mutex_unlock(&dsp[e->shift_l].pwr_lock);
 
-	if (dsp[e->shift_l].virt2_read)
-		dev_info(dsp[e->shift_l].dev,
-			 "DSPINITDIAG fw_put ctl=%s req=%u cur=%d ret=%d\n",
-			 kcontrol->id.name,
-			 ucontrol->value.enumerated.item[0],
-			 dsp[e->shift_l].fw, ret);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(wm_adsp_fw_put);
@@ -1484,25 +1466,6 @@ static int wm_coeff_write_acked_control(struct wm_coeff_ctl *ctl,
 	return -ETIMEDOUT;
 }
 
-/* R4.9 DSPINITDIAG: coeff subnames whose bus writes are logged
- * (read-only observation, only when virt2_read is on) at stream
- * start: HAL calibration, channel balance and the fast-switch
- * delta download.  CH_BAL is the subname the protection firmware
- * publishes; CSPL_CHANNEL_BALANCE is kept for completeness. */
-static bool wm_adsp_dspinitdiag_watched(const char *subname)
-{
-	if (!subname)
-		return false;
-	return !strcmp(subname, "CAL_R") ||
-		!strcmp(subname, "CAL_AMBIENT") ||
-		!strcmp(subname, "CAL_STATUS") ||
-		!strcmp(subname, "CAL_CHECKSUM") ||
-		!strcmp(subname, "CH_BAL") ||
-		!strcmp(subname, "CSPL_CHANNEL_BALANCE") ||
-		!strcmp(subname, "CSPL_UPDATE_PARAMS_CONFIG") ||
-		!strcmp(subname, "CSPL_COMMAND");
-}
-
 static int wm_coeff_write_control(struct wm_coeff_ctl *ctl, const void *buf,
 				  size_t len)
 {
@@ -1520,13 +1483,6 @@ static int wm_coeff_write_control(struct wm_coeff_ctl *ctl, const void *buf,
 		return -ENOMEM;
 
 	ret = regmap_raw_write(dsp->regmap, reg, scratch, len);
-	/* R4.9 DSPINITDIAG: this funnel covers wm_adsp_write_ctl(),
-	 * wm_coeff_put/tlv puts while running, wm_coeff_k_put() and
-	 * the wm_coeff_sync_controls() flush of HAL-cached puts at
-	 * POST_PMU, so the logged ret is the actual bus-write result. */
-	if (dsp->virt2_read && wm_adsp_dspinitdiag_watched(ctl->subname))
-		adsp_info(dsp, "DSPINITDIAG coeff=%s len=%zu ret=%d\n",
-			  ctl->subname, len, ret);
 	if (ret) {
 		adsp_err(dsp, "Failed to write %zu bytes to %x: %d\n", len, reg,
 			 ret);
@@ -1611,9 +1567,6 @@ static int wm_coeff_put_acked(struct snd_kcontrol *kctl,
 
 	mutex_unlock(&ctl->dsp->pwr_lock);
 
-	if (ctl->dsp->virt2_read && wm_adsp_dspinitdiag_watched(ctl->subname))
-		adsp_info(ctl->dsp, "DSPINITDIAG acked coeff=%s val=%u ret=%d\n",
-			  ctl->subname, val, ret);
 	return ret;
 }
 
@@ -4004,9 +3957,6 @@ int wm_adsp2_preloader_put(struct snd_kcontrol *kcontrol,
 
 	//flush_work(&dsp->boot_work);
 
-	if (dsp->virt2_read)
-		dev_info(dsp->dev, "DSPINITDIAG preload ctl=%s val=%ld ret=0\n",
-			 kcontrol->id.name, ucontrol->value.integer.value[0]);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_adsp2_preloader_put);
@@ -4278,46 +4228,7 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 		//wm_halo_apply_calibration(w);
 
 		wm_adsp_diag_cspl(dsp, "N3_rate_pre");
-		if (dsp->rate_prewrite) {
-			adsp_dbg(dsp, "Setting RX rates.\n");
-			ret = wm_halo_set_rate_block(dsp, HALO_SAMPLE_RATE_RX1,
-				dsp->n_rx_channels,
-				dsp->rx_rate_cache);
-			if (ret) {
-				adsp_err(dsp, "Failed to set RX rates.\n");
-				goto err;
-			}
-			adsp_dbg(dsp, "Setting TX rates.\n");
-			ret = wm_halo_set_rate_block(dsp, HALO_SAMPLE_RATE_TX1,
-				dsp->n_tx_channels,
-				dsp->tx_rate_cache);
-			if (ret) {
-				adsp_err(dsp, "Failed to set TX rates.\n");
-				goto err;
-			}
-		} else {
-			adsp_info(dsp,
-				"HALO rate prewrite skipped (rate_prewrite=0, rx0=0x%x tx0=0x%x, n_rx=%u n_tx=%u)\n",
-				dsp->rx_rate_cache ? dsp->rx_rate_cache[0] : 0,
-				dsp->tx_rate_cache ? dsp->tx_rate_cache[0] : 0,
-				dsp->n_rx_channels, dsp->n_tx_channels);
-		}
-
 		wm_adsp_diag_cspl(dsp, "N4_rate_after");
-		{
-			unsigned int rx1 = 0, tx1 = 0;
-			int rx_ret, tx_ret;
-
-			regcache_cache_bypass(dsp->regmap, true);
-			rx_ret = regmap_read(dsp->regmap,
-				dsp->base + HALO_SAMPLE_RATE_RX1, &rx1);
-			tx_ret = regmap_read(dsp->regmap,
-				dsp->base + HALO_SAMPLE_RATE_TX1, &tx1);
-			regcache_cache_bypass(dsp->regmap, false);
-			adsp_info(dsp,
-				"CSPLDIAG node=N4_rate_bypass rate_prewrite=%d rx1=0x%x(%d) tx1=0x%x(%d)\n",
-				dsp->rate_prewrite ? 1 : 0, rx1, rx_ret, tx1, tx_ret);
-		}
 		ret = wm_halo_clear_stream_arb(dsp);
 		if (ret != 0)
 			goto err;
@@ -4335,28 +4246,6 @@ int wm_halo_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
 			goto err;
 
 		wm_adsp_diag_cspl(dsp, "N5_core_en_pre");
-		/* R4.8: when virt2_read is on, log the actual
-		 * PLL_CLK_CTRL hardware state (cache bypass -- the
-		 * register is non-volatile) immediately before the
-		 * HALO_CORE_EN write of this power-up, so
-		 * preload/cold-start experiments can see bit16 as
-		 * the firmware core starts, not just the software
-		 * pll_force variable.  Zero extra bus reads when
-		 * virt2_read is off. */
-		if (dsp->virt2_read) {
-			unsigned int pll_ctrl = 0;
-			int pll_ret;
-
-			regcache_cache_bypass(dsp->regmap, true);
-			pll_ret = regmap_read(dsp->regmap,
-					      CS35L41_PLL_CLK_CTRL, &pll_ctrl);
-			regcache_cache_bypass(dsp->regmap, false);
-			adsp_info(dsp,
-				"CSPLDIAG node=N5_pll_pre pll_clk_ctrl=0x%x bit16=%d(%d)\n",
-				pll_ctrl,
-				(pll_ctrl & CS35L41_PLL_FORCE_EN_MASK) ? 1 : 0,
-				pll_ret);
-		}
 		ret = regmap_update_bits(dsp->regmap,
 					 dsp->base + HALO_CCM_CORE_CONTROL,
 					 HALO_CORE_EN, HALO_CORE_EN);
@@ -4908,50 +4797,6 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * so wm_halo_apply_calibration() writes nothing by default
 	 * and cannot clobber firmware/HAL calibration.
 	 */
-	/* R4.13-K1: default off. Stock writes the DSP RX/TX rates
-	 * once at probe (fs2 patch in cs35l41_dsp_init), not at every
-	 * POST_PMU; the DSP Debug Rate Prewrite control can still
-	 * re-enable the per-power-up prewrite experiment.
-	 */
-	dsp->rate_prewrite = false;
-	/* R4.11-P5: default off, matching stock cs35l41_dsp_load_ev
-	 * (audio_cirrus_cs35l41.ko 0x103b98), which has no pre-RESUME
-	 * DSP_VIRT1_MBOX_8 (AMP Enable) write; stock writes the cached
-	 * amp_enable only in Main AMP POST_PMU, after RESUME.  The
-	 * DSP Debug W1 Prewrite control can re-enable the R4.5
-	 * experiment. */
-	dsp->w1_prewrite = false;
-	/* R4.6: default keeps the R4.5 wait-timeout behaviour (send
-	 * nothing); HAL may set this via the DSP Debug None Handshake
-	 * control. */
-	dsp->none_handshake = false;
-	/* R4.6: default keeps the R4.5 running gate on the fast-switch
-	 * Enable edge; HAL may clear this via the DSP Debug Fs Running
-	 * Gate control. */
-	dsp->fs_running_gate = true;
-	/* R4.7: dc_fix defaults off (R4.6 DC branch kept); HAL may set
-	 * this via the DSP Debug Dc Fix control. */
-	dsp->dc_fix = false;
-	/* R4.7/R4.8: pll_force initial value comes from the build
-	 * config CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT (default
-	 * y = R4.6 behaviour), so pre-push set_sysclk and the
-	 * get-visible value match the build variant; HAL/tooling
-	 * may still push DSP Debug Pll Force afterwards, which
-	 * then governs set_sysclk writes.  The probe/set_pdata
-	 * bit16 write is build-gated in cs35l41_set_pdata(). */
-	dsp->pll_force =
-		IS_ENABLED(CONFIG_SND_SOC_CS35L41_PLL_FORCE_DEFAULT);
-	/* R4.10 P4: no runtime override pushed yet. */
-	dsp->pll_force_pushed = false;
-	/* R4.9: virt2_read defaults ON (first-boot auto-capture, no
-	 * userspace push needed); it can still be cleared at runtime
-	 * via the DSP Debug Virt2 Read control. */
-	dsp->virt2_read = true;
-	/* R4.10-P2 ready_mode: default off (0) = exact R4.9 behaviour
-	 * (no HALO_STATE polling, zero added reads); HAL may set 1 via
-	 * DSP Debug Ready Mode.
-	 */
-	dsp->ready_mode = false;
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wm_halo_init);
