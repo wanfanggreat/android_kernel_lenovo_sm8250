@@ -5978,6 +5978,26 @@ static int cs35l41_restore(struct cs35l41_private *cs35l41)
 	return 0;
 }
 
+/*
+ * Stock cs35l41_set_dsp_to_fs2_patch (17 entries, applied in
+ * cs35l41_dsp_init after the RX5-RX8 source writes, before
+ * register_component): DSP1 RX1-RX8/TX1-TX8 rates = 1, then
+ * TST_FS_MON0 = 0x000A3016.  Stock applies it with no TEST_KEY
+ * sequence around 0x2d10; replicated faithfully (bind-time
+ * dai_set_sysclk rewrites 0x2d10 under the key sequence).
+ */
+static const struct reg_sequence cs35l41_set_dsp_to_fs2_patch[] = {
+	{ CS35L41_DSP1_RX1_RATE, 0x1 }, { CS35L41_DSP1_RX2_RATE, 0x1 },
+	{ CS35L41_DSP1_RX3_RATE, 0x1 }, { CS35L41_DSP1_RX4_RATE, 0x1 },
+	{ CS35L41_DSP1_RX5_RATE, 0x1 }, { CS35L41_DSP1_RX6_RATE, 0x1 },
+	{ CS35L41_DSP1_RX7_RATE, 0x1 }, { CS35L41_DSP1_RX8_RATE, 0x1 },
+	{ CS35L41_DSP1_TX1_RATE, 0x1 }, { CS35L41_DSP1_TX2_RATE, 0x1 },
+	{ CS35L41_DSP1_TX3_RATE, 0x1 }, { CS35L41_DSP1_TX4_RATE, 0x1 },
+	{ CS35L41_DSP1_TX5_RATE, 0x1 }, { CS35L41_DSP1_TX6_RATE, 0x1 },
+	{ CS35L41_DSP1_TX7_RATE, 0x1 }, { CS35L41_DSP1_TX8_RATE, 0x1 },
+	{ CS35L41_TST_FS_MON0, 0x000A3016 },
+};
+
 static int cs35l41_dsp_init(struct cs35l41_private *cs35l41)
 {
 	struct wm_adsp *dsp;
@@ -6022,6 +6042,13 @@ static int cs35l41_dsp_init(struct cs35l41_private *cs35l41)
 		     CS35L41_INPUT_SRC_TEMPMON);
 	regmap_write(cs35l41->regmap, CS35L41_DSP1_RX8_SRC,
 		     CS35L41_INPUT_SRC_RSVD);
+
+	/* Stock logs and continues on FS2 patch failure. */
+	ret = regmap_multi_reg_write(cs35l41->regmap,
+				     cs35l41_set_dsp_to_fs2_patch,
+				     ARRAY_SIZE(cs35l41_set_dsp_to_fs2_patch));
+	if (ret < 0)
+		dev_err(cs35l41->dev, "Failed to apply FS2 patch %d.\n", ret);
 
 	ret = regmap_read(cs35l41->regmap, CS35L41_REVID, &chip_revid);
 	if (ret < 0) {
