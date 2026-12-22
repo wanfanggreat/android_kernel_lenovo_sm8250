@@ -2893,8 +2893,15 @@ static SOC_VALUE_ENUM_SINGLE_DECL(cs35l41_pcm_source_enum, CS35L41_DAC_PCM1_SRC,
 static const struct snd_kcontrol_new pcm_source_mux =
 	SOC_DAPM_ENUM("PCM Source", cs35l41_pcm_source_enum);
 
+/* R4.14-K1: VBSTMON entry (stock/K81/Pixel position, between
+ * VPMON and DSPTX1).  SOC_VALUE_ENUM encodes the register field
+ * from cs35l41_tx_input_values[], so inserting here preserves
+ * every existing entry's register value; only the DSPTX1/DSPTX2
+ * enum indices shift by one.
+ */
 static const char *const cs35l41_tx_input_texts[] = {
-	"Zero", "ASPRX1", "ASPRX2", "VMON", "IMON", "VPMON", "DSPTX1", "DSPTX2"
+	"Zero", "ASPRX1", "ASPRX2", "VMON", "IMON", "VPMON", "VBSTMON",
+	"DSPTX1", "DSPTX2"
 };
 static const unsigned int cs35l41_tx_input_values[] = {
 	0x00,
@@ -2903,6 +2910,7 @@ static const unsigned int cs35l41_tx_input_values[] = {
 	CS35L41_INPUT_SRC_VMON,
 	CS35L41_INPUT_SRC_IMON,
 	CS35L41_INPUT_SRC_VPMON,
+	CS35L41_INPUT_SRC_VBSTMON,
 	CS35L41_INPUT_DSP_TX1,
 	CS35L41_INPUT_DSP_TX2
 };
