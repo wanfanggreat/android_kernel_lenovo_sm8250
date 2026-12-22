@@ -79,105 +79,6 @@ struct wm_adsp_fw_defs {
 	bool voice_trigger;
 };
 
-/* R4.6 state_poll diagnostics, R4.10-P1 early anchoring: event
- * samples (pre/post CORE_EN, pre/post RESUME) are captured
- * synchronously in the load path and RESUME-offset samples are
- * taken by the delayed worker anchored to the actual RESUME
- * command timestamp (not to load_ev entry, so an inserted
- * HALO ready-wait between CORE_EN and RESUME shifts the offsets
- * with the RESUME itself).  All samples are cached and summarised
- * once at the end of the window (or on cancel).  All reads are
- * read-only; the IRQ1_STATUS2 ACK sticky is never cleared and no
- * mailbox ACK is consumed by the poller.
- * Per-sample registers: HALO_STATE, HALO_HEARTBEAT (virt2_read),
- * CSPL_STATE, CSPL_ERRORNO, CSPL_MBOX_STS (=DSP_MBOX_2, 0x13004),
- * IRQ1_STATUS2, PWR_CTRL1 GLOBAL_EN bit, PLL_CLK_CTRL and
- * CLOCK_DETECT_1, each with its own return code. */
-#define WM_ADSP_STATE_POLL_MAX_SAMPLES 64
-#define WM_ADSP_STATE_POLL_INTERVAL_MS 5
-#define WM_ADSP_STATE_POLL_WINDOW_MS 250
-/* RESUME-relative worker offsets (ms); see wm_adsp.c.  Together
- * with the 4 synchronous event anchors this bounds a cycle at
- * ~15 samples. */
-#define WM_ADSP_STATE_POLL_NRESUME_OFFSETS 11
-/* R4.11-P4 runtime extension: after the unchanged early window,
- * the same worker keeps sampling into a per-amp ring while the
- * DSP/stream is active.  Runtime-1 covers 300ms..3s at 50ms
- * cadence, runtime-2 covers 3s..30s at 500ms cadence (last
- * nominal sample at 29500ms).  The per-amp stagger slot derived
- * from the I2C address spreads the four amps' bursts inside
- * each cadence window. */
-#define WM_ADSP_STATE_POLL_RUNTIME_RING_SIZE 64
-#define WM_ADSP_STATE_POLL_RUNTIME_PHASE1_START_MS 300
-#define WM_ADSP_STATE_POLL_RUNTIME_PHASE1_END_MS 3000
-#define WM_ADSP_STATE_POLL_RUNTIME_PHASE1_STEP_MS 50
-#define WM_ADSP_STATE_POLL_RUNTIME_PHASE1_STAGGER_MS 12
-#define WM_ADSP_STATE_POLL_RUNTIME_PHASE2_START_MS 3000
-#define WM_ADSP_STATE_POLL_RUNTIME_PHASE2_END_MS 30000
-#define WM_ADSP_STATE_POLL_RUNTIME_PHASE2_STEP_MS 500
-#define WM_ADSP_STATE_POLL_RUNTIME_PHASE2_STAGGER_MS 125
-/* R4.11-P4 first-ERROR snapshot window (ring entries). */
-#define WM_ADSP_STATE_POLL_SNAPSHOT_PRE_SAMPLES 12
-#define WM_ADSP_STATE_POLL_SNAPSHOT_POST_SAMPLES 5
-
-struct wm_adsp_state_poll_sample {
-	ktime_t ts;		/* actual sample-start time */
-	ktime_t sched_ts;	/* scheduled time (offset samples) */
-	int sched_offset_ms;	/* -1 = event anchor, >=0 = resume+Ns */
-	char anchor[24];
-	int state;
-	int errorno;
-	/* CSPL_MBOX_STS register value (DSP_MBOX_2, 0x13004). */
-	unsigned int sts;
-	unsigned int irq1_status2;
-	unsigned int global_en;
-	int state_ret;
-	int errorno_ret;
-	int sts_ret;
-	int irq_ret;
-	int pwr_ret;
-	/* R4.7 virt2_read per-sample firmware-liveness reads
-	 * (HALO_HEARTBEAT / HALO_STATE coeff controls); untouched
-	 * (zero) unless virt2_read is on. */
-	int halo_heartbeat;
-	int halo_state;
-	int halo_heartbeat_ret;
-	int halo_state_ret;
-	/* R4.10-P1 per-sample PLL_CLK_CTRL / CLOCK_DETECT_1. */
-	unsigned int pll_clk_ctrl;
-	int pll_ret;
-	unsigned int clock_detect1;
-	int clock_detect1_ret;
-	/* R4.10-P1 async late-ACK observation: filled only on the
-	 * first sample of a cycle that sees IRQ1_STATUS2 bit21 with
-	 * virt2_read on (-ENODATA on every other sample).  Pure
-	 * reads of DSP_VIRT2_MBOX_1 (0x13040) and DSP_MBOX_1
-	 * (0x13000); never writes/clears any STATUS register. */
-	unsigned int virt2_mbox1;
-	unsigned int dsp_mbox1;
-	int virt2_mbox1_ret;
-	int dsp_mbox1_ret;
-	/* R4.11-P4 runtime-ring fields (runtime samples only; the
-	 * early window never reads these and they stay zero /
-	 * -ENODATA there).  seq is the monotonic per-cycle runtime
-	 * ring sequence (ring_pos = seq % RING_SIZE). */
-	unsigned long long seq;
-	int cal_set_status;
-	int cal_set_status_ret;
-	int cspl_temperature;
-	int cspl_temperature_ret;
-	/* BDLOG_VMON_LOW_FLAG coeff (the vmon_low source already
-	 * used by cs35l41_diag_vpbr in cs35l41.c). */
-	int vmon_low;
-	int vmon_low_ret;
-	unsigned int vpbr_status;
-	int vpbr_status_ret;
-	unsigned int irq1_status1;
-	int irq1_status1_ret;
-	unsigned int dsp_wdt_status;
-	int dsp_wdt_ret;
-};
-
 struct wm_adsp {
 	const char *part;
 	const char *name;
@@ -231,16 +132,6 @@ struct wm_adsp {
 	 * (no running gate, download on the 0->1 edge even before
 	 * running, provided the firmware coeff controls exist). */
 	bool fs_running_gate;
-	/* R4.6 diagnostics switch, R4.14-K1 default OFF: 1 = run the
-	 * post-RESUME state poll described above; 0 = poll off. */
-	bool state_poll;
-	/* R4.12-P5 diagnostics switch, R4.14-K1 default OFF:
-	 * 1 = enter the runtime phase after the early window
-	 * (runtime active iff state_poll == 1 && this == 1, i.e.
-	 * "DSP Debug Runtime Poll"); 0 = early window only,
-	 * exactly as pre-R4.11.  Enables A/B diagnosis of
-	 * runtime-sampler interference. */
-	bool state_poll_runtime_poll;
 	/* R4.7 alignment switch: 1 = skip the legacy IRQ DC branch
 	 * actions for IRQ1_STATUS2 bit21 in cs35l41_irq (no
 	 * IRQ1_MASK2 write, no bit21 clear, no "DC current detected"
@@ -275,59 +166,6 @@ struct wm_adsp {
 	 * Ready Mode.
 	 */
 	bool ready_mode;
-	bool state_poll_work_init;
-	bool state_poll_active;
-	bool state_poll_summary_done;
-	/* R4.10-P1: buffer begun for a cycle (synchronous event
-	 * anchors may be appended) before the worker is scheduled
-	 * by wm_adsp_state_poll_start(). */
-	bool state_poll_early;
-	unsigned int state_poll_next_offset;
-	struct delayed_work state_poll_work;
-	unsigned int state_poll_nsamples;
-	unsigned int state_poll_cycle;
-	int state_poll_extclk_freq;
-	ktime_t state_poll_start_ts;
-	ktime_t state_poll_core_en_ts;
-	ktime_t state_poll_resume_cmd_ts;
-	ktime_t state_poll_ack_start_ts;
-	ktime_t state_poll_ack_end_ts;
-	struct wm_adsp_state_poll_sample
-		state_poll_samples[WM_ADSP_STATE_POLL_MAX_SAMPLES];
-	/* R4.11-P4 runtime extension state (same worker/lifecycle
-	 * as the early window; reset by begin/start, flushed by
-	 * cancel exactly like the early summary). */
-	bool state_poll_runtime_started;
-	bool state_poll_runtime_done;
-	bool state_poll_snapshot_done;
-	bool state_poll_error_pending;
-	unsigned int state_poll_runtime_phase;	/* 1 or 2, 0 = none */
-	int state_poll_runtime_next_ms;	/* next nominal offset */
-	unsigned int state_poll_runtime_stagger_slot;	/* 0..3 */
-	unsigned long long state_poll_runtime_total;	/* taken */
-	unsigned long long state_poll_runtime_skipped;	/* missed */
-	unsigned long long state_poll_error_seq;
-	unsigned int state_poll_error_post_count;
-	int state_poll_prev_state;
-	bool state_poll_prev_state_valid;
-	/* R4.12-P5: CORE_EN sequence rank for this cycle (module-
-	 * static counter in wm_adsp.c incremented at the HALO_CORE_EN
-	 * write in wm_halo_event(); 0 = no CORE_EN this cycle, e.g.
-	 * a warm retained cycle).  Reset by state_poll_begin(), which
-	 * runs before wm_halo_event() in the load path. */
-	unsigned long long state_poll_core_en_seq;
-	/* R4.12-P5: first ERROR was detected in the early window
-	 * (state_poll_error_early_idx indexes state_poll_samples[]);
-	 * the snapshot then prints early pre/error entries plus any
-	 * runtime post entries collected after the transition. */
-	bool state_poll_error_is_early;
-	unsigned int state_poll_error_early_idx;
-	/* R4.12-P5: how the early window handed over to runtime
-	 * (last_offset / safety_bound / buffer_full / none), printed
-	 * in the CSPLRT/CSPLSNAP headers. */
-	char state_poll_early_exit[24];
-	struct wm_adsp_state_poll_sample
-		state_poll_runtime[WM_ADSP_STATE_POLL_RUNTIME_RING_SIZE];
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;
@@ -480,10 +318,5 @@ int wm_adsp_write_ctl(struct wm_adsp *dsp, const char *name, const void *buf,
 		      size_t len);
 int wm_adsp_read_ctl(struct wm_adsp *dsp, const char *name, void *buf,
 		     size_t len);
-void wm_adsp_state_poll_begin(struct wm_adsp *dsp, unsigned int cycle);
-void wm_adsp_state_poll_capture(struct wm_adsp *dsp, const char *anchor);
-void wm_adsp_state_poll_start(struct wm_adsp *dsp, unsigned int cycle,
-			      int extclk_freq);
-void wm_adsp_state_poll_cancel(struct wm_adsp *dsp);
 
 #endif

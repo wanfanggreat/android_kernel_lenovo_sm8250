@@ -508,23 +508,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 	case SND_SOC_DAPM_POST_PMU:
 		cs35l41->dsp_power_cycle++;
 		cs35l41_pll_diag_log(cs35l41, "pre_core_en");
-		/* R4.6 state_poll: fresh timestamp set for this cycle so a
-		 * retained (non-cold) cycle cannot inherit a stale
-		 * CORE_EN time from a previous cold start. */
-		if (cs35l41->dsp.state_poll) {
-			cs35l41->dsp.state_poll_core_en_ts = ktime_set(0, 0);
-			cs35l41->dsp.state_poll_resume_cmd_ts = ktime_set(0, 0);
-			cs35l41->dsp.state_poll_ack_start_ts = ktime_set(0, 0);
-			cs35l41->dsp.state_poll_ack_end_ts = ktime_set(0, 0);
-		}
-		/* R4.10-P1: begin the early state_poll cycle before
-		 * wm_halo_event so its synchronous pre/post CORE_EN
-		 * anchors land in the same buffer the RESUME-offset
-		 * worker later extends (the R4.9 worker started only
-		 * after set_csplmboxcmd returned, missing the first
-		 * ~101ms).  No-op when state_poll=0. */
-		wm_adsp_state_poll_begin(&cs35l41->dsp,
-					 cs35l41->dsp_power_cycle);
 		/* R4.10-P3 startup_mode: event-order diagnostic
 		 * entry snapshot (return codes unchanged below). */
 		dev_info(cs35l41->dev,
@@ -540,10 +523,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 					"wm_halo_event POST_PMU failed: %d (fw=%d)\n",
 					ret, cs35l41->dsp.fw);
 				cs35l41->halo_booted = false;
-				/* R4.10-P1: flush any early anchors
-				 * (e.g. pre_core_en) instead of dropping
-				 * them; no-op when state_poll=0. */
-				wm_adsp_state_poll_cancel(&cs35l41->dsp);
 				dev_info(cs35l41->dev,
 					 "DAPMORDER widget=DSP1 event=POST_PMU cold=1 wm_halo_event failed cycle=%u ret=%d\n",
 					 cs35l41->dsp_power_cycle, ret);
@@ -597,7 +576,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			if (cs35l41->dsp.ready_mode) {
 				ret = cs35l41_halo_ready_wait(cs35l41);
 				if (ret) {
-					wm_adsp_state_poll_cancel(&cs35l41->dsp);
 					return ret;
 				}
 			}
@@ -633,7 +611,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 						wait_first_ret, ret, raw_sts,
 						raw_sts_ret,
 						cs35l41->dsp_power_cycle);
-					wm_adsp_state_poll_cancel(&cs35l41->dsp);
 					/* R4.10-P3 startup_mode: event-order
 					 * diagnostic; ret unchanged.  Note
 					 * pending_resume is untouched here:
@@ -649,7 +626,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				dev_err(cs35l41->dev,
 					"CSPL status not ready (dsp_mbox_2_cspl_mbox_sts_0x13004_last=0x%x): %d\n",
 					fw_status, ret);
-				wm_adsp_state_poll_cancel(&cs35l41->dsp);
 				/* R4.10-P3 startup_mode: event-order
 				 * diagnostic; ret unchanged (see the
 				 * none_handshake note above). */
@@ -662,13 +638,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			}
 			cs35l41->cspl_sts_last = fw_status;
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
-			/* R4.10-P1: pre-RESUME event anchor (after the
-			 * wait_ready poll above, immediately before the
-			 * mailbox command write).  If a HALO ready-wait
-			 * is inserted between CORE_EN and RESUME this
-			 * sample timestamps its end. */
-			wm_adsp_state_poll_capture(&cs35l41->dsp,
-						   "pre_resume");
 			cs35l41_pll_diag_log(cs35l41, "pre_resume");
 			/* R4.10-P3 startup_mode */
 			if (cold_start &&
@@ -692,9 +661,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 					 "DAPMORDER widget=DSP1 event=POST_PMU startup_mode=1 cold=1 defer RESUME sts=%u cmd=%d pending_resume=1 cycle=%u ret=0\n",
 					 fw_status, mboxcmd,
 					 cs35l41->dsp_power_cycle);
-				/* R4.10 merge: flush the begun
-				 * early-anchor buffer. */
-				wm_adsp_state_poll_cancel(&cs35l41->dsp);
 				return 0;
 			}
 			/* R4.10-P3 startup_mode */
@@ -761,7 +727,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 					 fw_status,
 					 cs35l41->dsp_power_cycle);
 				if (state_ret) {
-					wm_adsp_state_poll_cancel(&cs35l41->dsp);
 					return state_ret;
 				}
 				if (be32_to_cpu(cspl_state) !=
@@ -772,33 +737,16 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 						be32_to_cpu(cspl_state),
 						be32_to_cpu(cspl_errorno),
 						cs35l41->dsp_power_cycle);
-					wm_adsp_state_poll_cancel(&cs35l41->dsp);
 					return -ENOMSG;
 				}
 			}
 			/* R4.10-P3 startup_mode (end) */
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, cold_start,
 						      false);
-			/* R4.10-P1: post-RESUME-return event anchor.
-			 * With the synchronous late wait removed this
-			 * is ~5ms after the command on ACK timeout
-			 * (~1-2ms on ACK), not ~100ms. */
-			wm_adsp_state_poll_capture(&cs35l41->dsp,
-						   "post_resume_return");
 			dev_info(cs35l41->dev,
 				"CSPL mailbox start: dsp_mbox_2_cspl_mbox_sts_0x13004=%u cmd=%d ret=%d cycle=%u\n",
 				fw_status, mboxcmd, ret,
 					cs35l41->dsp_power_cycle);
-			/* R4.6 state_poll, R4.10-P1 anchoring: extend
-			 * the already-begun early buffer with
-			 * RESUME-relative offset samples (+5..+150ms
-			 * rel. the actual RESUME command timestamp),
-			 * on both success and failure (a timed-out
-			 * RESUME is exactly what must be timed).
-			 * No-op when state_poll=0. */
-			wm_adsp_state_poll_start(&cs35l41->dsp,
-						 cs35l41->dsp_power_cycle,
-						 cs35l41->extclk_freq);
 			if (ret) {
 				dev_err(cs35l41->dev,
 					"CSPL mailbox start failed (dsp_mbox_2_cspl_mbox_sts_0x13004=%u cmd=%d): %d\n",
@@ -824,8 +772,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 			if (mboxcmd != CSPL_MBOX_CMD_PAUSE)
 				cs35l41->cold_pending_resume = false;
 		}
-		if (!cs35l41->dsp.running)
-			wm_adsp_state_poll_cancel(&cs35l41->dsp);
 		/* R4.10-P3 startup_mode: event-order diagnostic;
 		 * ret unchanged (0 on this path). */
 		dev_info(cs35l41->dev,
@@ -1437,72 +1383,7 @@ static int cs35l41_dsp_fs_running_gate_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
-static int cs35l41_dsp_state_poll_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
 
-	ucontrol->value.integer.value[0] = cs35l41->dsp.state_poll ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_state_poll_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.state_poll = v;
-	dev_info(cs35l41->dev,
-		"DSP debug state_poll=%ld (applies next DSP power-up)\n", v);
-	return 0;
-}
-
-/* R4.12-P5: runtime-phase gate only.  0 = early window only
- * (stops at window end as pre-R4.11); 1 = runtime active iff
- * state_poll==1 && runtime_poll==1.  Both default 0
- * (R4.14-K1).  Never touches the early window or the cancel
- * pairing in dsp_load_ev. */
-static int cs35l41_dsp_runtime_poll_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] =
-		cs35l41->dsp.state_poll_runtime_poll ? 1 : 0;
-
-	return 0;
-}
-
-static int cs35l41_dsp_runtime_poll_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	cs35l41->dsp.state_poll_runtime_poll = v;
-	dev_info(cs35l41->dev,
-		"DSP debug runtime_poll=%ld (applies next DSP power-up; early window unchanged)\n",
-		v);
-	return 0;
-}
 
 static int cs35l41_dsp_dc_fix_get(struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
@@ -1910,9 +1791,6 @@ static int cs35l41_amp_reset_member_restore(
 	int ret = 0, attempt, timeout;
 	unsigned int val = 0;
 
-	/* R4.6: a fault reset must not leave a state poll sampling
-	 * across the reset pulse. */
-	wm_adsp_state_poll_cancel(&cs35l41->dsp);
 
 	timeout = 100;
 	do {
@@ -2652,19 +2530,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 
 	cmd_ret = regmap_write(cs35l41->regmap, CS35L41_CSPL_MBOX_CMD_DRV,
 					cmd);
-	/* R4.6 state_poll: timestamp the start-command write itself
-	 * (start commands only, so a PAUSE/NONE inside the poll
-	 * window cannot overwrite them). */
-	if (cs35l41->dsp.state_poll &&
-	    (cmd == CSPL_MBOX_CMD_RESUME || cmd == CSPL_MBOX_CMD_REINIT)) {
-		cs35l41->dsp.state_poll_resume_cmd_ts = ktime_get();
-		if (cmd == CSPL_MBOX_CMD_RESUME)
-			dev_info(cs35l41->dev,
-				 "CSPLPOLL resume_cmd_ts_ms=%lld cmd=%d\n",
-				 (long long)ktime_to_ms(
-					 cs35l41->dsp.state_poll_resume_cmd_ts),
-				 cmd);
-	}
 	if (cmd_ret < 0) {
 		if (!first_ret)
 			first_ret = cmd_ret;
@@ -2673,10 +2538,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			cmd, cmd_ret);
 	} else {
 		/* Poll for DSP ACK */
-		if (cs35l41->dsp.state_poll &&
-		    (cmd == CSPL_MBOX_CMD_RESUME ||
-		     cmd == CSPL_MBOX_CMD_REINIT))
-			cs35l41->dsp.state_poll_ack_start_ts = ktime_get();
 		ack_poll_start_ts = ktime_get();
 		for (i = 0; i < ack_polls_max; i++) {
 			ack_polls++;
@@ -2735,25 +2596,7 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 			}
 		}
 
-		if (cs35l41->dsp.state_poll &&
-		    (cmd == CSPL_MBOX_CMD_RESUME ||
-		     cmd == CSPL_MBOX_CMD_REINIT))
-			cs35l41->dsp.state_poll_ack_end_ts = ktime_get();
 
-		/* R4.10-P1: the R4.7 synchronous late-ACK observation
-		 * loop (poll bit21 out to 100 polls, ~95ms) is removed:
-		 * it blocked this POST_PMU/DAPM path (and therefore
-		 * GLOBAL_EN/DAPM completion for every later widget)
-		 * and, by delaying wm_adsp_state_poll_start() until
-		 * it finished, pushed the first CSPLPOLL sample to
-		 * ~+101ms after CORE_EN.  A late bit21/VIRT2 arrival
-		 * is now observed asynchronously by the state_poll
-		 * worker (read-only IRQ1_STATUS2 samples at
-		 * RESUME-relative offsets; first bit21 sample reads
-		 * DSP_VIRT2_MBOX_1/DSP_MBOX_1 once without clearing
-		 * anything).  The normal ACK window and all return
-		 * values below are unchanged; a late arrival can no
-		 * longer hold up, or be mistaken for, this command. */
 
 		if (!ack)
 			dev_err(cs35l41->dev,
@@ -3089,12 +2932,6 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Fs Running Gate", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_fs_running_gate_get,
 				cs35l41_dsp_fs_running_gate_put),
-			SOC_SINGLE_EXT("DSP Debug State Poll", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_state_poll_get,
-				cs35l41_dsp_state_poll_put),
-			SOC_SINGLE_EXT("DSP Debug Runtime Poll", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_runtime_poll_get,
-				cs35l41_dsp_runtime_poll_put),
 			SOC_SINGLE_EXT("DSP Debug Dc Fix", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_dc_fix_get,
 				cs35l41_dsp_dc_fix_put),
@@ -3546,9 +3383,6 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 					1 << CS35L41_AMP_MUTE_SHIFT);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		/* R4.6: stop any in-flight state poll before the PAUSE
-		 * transaction below (prints the cancelled summary). */
-		wm_adsp_state_poll_cancel(&cs35l41->dsp);
 		if (cs35l41->dsp.running && cs35l41->pcm_source_dsp) {
 			/* Stock POST_PMD does not mask IRQ1 here; the
 			 * mailbox helper unmasks/remasks IRQ2 itself. */
