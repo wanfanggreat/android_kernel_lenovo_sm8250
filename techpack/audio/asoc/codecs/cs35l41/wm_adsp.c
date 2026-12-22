@@ -6319,13 +6319,6 @@ int wm_halo_init(struct wm_adsp *dsp, struct mutex *rate_lock)
 	 * DSP Debug Ready Mode.
 	 */
 	dsp->ready_mode = false;
-	/* R4.7/R4.8: mute_gate defaults CLOSED (1 = DSP-path unmute
-	 * blocked).  R4.8 final: the gate is permanently closed in
-	 * this build -- the DSP Debug Mute Gate kcontrol put
-	 * rejects 0, so no userspace path can open it. */
-	dsp->mute_gate = true;
-	dsp->mute_gate_blocked = false;
-	dsp->mute_gate_release_logged = false;
 	/* R4.12-P5: warm the cached boot_id at probe (sleepable);
 	 * a failure here (procfs not mounted yet) is retried at
 	 * state_poll_begin/first header print and never fails init. */

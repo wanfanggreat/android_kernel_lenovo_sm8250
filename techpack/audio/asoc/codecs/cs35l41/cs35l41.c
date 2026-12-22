@@ -109,9 +109,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 static int cs35l41_restore(struct cs35l41_private *cs35l41);
 static int cs35l41_exit_hibernate(struct cs35l41_private *cs35l41);
 static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41);
-/* R4.8 mute-gate helpers (defined after cs35l41_pcm_source_event). */
-static bool cs35l41_mute_gate_blocking(struct cs35l41_private *cs35l41);
-static void cs35l41_mute_gate_force_muted(struct cs35l41_private *cs35l41);
 
 /* R4.10 P4 PLL_FORCE_EN guarantee.  Effective force = runtime
  * kcontrol override when one has been pushed (DSP Debug Pll
@@ -1654,55 +1651,6 @@ static int cs35l41_dsp_ready_mode_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
-static int cs35l41_dsp_mute_gate_get(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.mute_gate ? 1 : 0;
-
-	return 0;
-}
-
-/*
- * R4.8 final: writing 0 (open) is FORBIDDEN in this build.  The
- * gate is permanently closed -- this put is the single userspace
- * entry point for the gate, so rejecting here means no userspace
- * path (tinymix, mixer ctl, exp tool copies) can open it.  A 0
- * write is rejected with -EPERM, logged once per device, and
- * the gate stays closed (readback always 1: the field is set
- * true at init and can never become false).  Writing 1 remains
- * OK and idempotent.  Enforcement itself (blocking/force-muted
- * funnel, ASP unaffected) is unchanged. */
-static int cs35l41_dsp_mute_gate_put(struct snd_kcontrol *kcontrol,
-					struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-
-	if (v != 0 && v != 1)
-		return -EINVAL;
-	if (v == 0) {
-		if (!cs35l41->dsp.mute_gate_release_logged) {
-			cs35l41->dsp.mute_gate_release_logged = true;
-			dev_warn(cs35l41->dev,
-				 "mute gate release disabled in this build: gate held closed\n");
-		}
-		return -EPERM;
-	}
-	cs35l41->dsp.mute_gate = true;
-	cs35l41->dsp.mute_gate_blocked = false;
-	dev_info(cs35l41->dev,
-		"DSP debug mute_gate=1 (CLOSED: DSP-path unmute blocked)\n");
-	return 0;
-}
-
 /*
  * Read-only DSP/amp status controls.  These exist so a DSP
  * bring-up test can read state with tinymix without writing any
@@ -1978,22 +1926,9 @@ static int cs35l41_amp_reset_member_restore(
 		timeout--;
 	} while (!(val & CS35L41_OTP_BOOT_DONE));
 
-	/* R4.8 mute gate: regcache_sync() below replays every
-	 * cached non-volatile register to hardware after the
-	 * reset pulse.  If the gate is blocking, first scrub the
-	 * cache entries for both mute fields to their muted
-	 * values (cache-only writes, no bus access) so the sync
-	 * itself can never replay an unmuted state behind the
-	 * closed gate; cs35l41_restore() then re-asserts mute on
-	 * its tail as well. */
-	if (cs35l41_mute_gate_blocking(cs35l41)) {
-		regcache_cache_only(cs35l41->regmap, true);
-		cs35l41_mute_gate_force_muted(cs35l41);
-		regcache_cache_only(cs35l41->regmap, false);
-	}
 	/* R4.10 P4: scrub the cached PLL_CLK_CTRL bit16 to the
-	 * effective value (cache-only window, like the mute scrub
-	 * above) so the regcache_sync() replay below can never
+	 * effective value (cache-only window) so the
+	 * regcache_sync() replay below can never
 	 * resurrect 0x10370 after a reset pulse when effective
 	 * force is 0.  cs35l41_restore()/set_pdata re-applies the
 	 * same mask to hardware right after the sync. */
@@ -3059,53 +2994,9 @@ static int cs35l41_amp_enable_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
-/*
- * R4.8: Digital PCM Volume owns AMP_DIG_VOL_CTRL (0x6000)
- * bits [13:3] (0x400 = muted, 0x000 = unmuted), so a plain
- * SOC_SINGLE_SX_TLV put would let any
- * volume write unmute the amp behind the closed DSP mute gate.
- * The descriptor below is identical to SOC_SINGLE_SX_TLV (same
- * name/info/get/TLV/private_value) except .put: when the gate
- * blocks, the muted field is written instead and success is
- * returned so callers do not retry-loop; otherwise the put is
- * exactly snd_soc_put_volsw_sx.  Get still reads the field back,
- * so a blocked put is visible as the muted field value.  Note a
- * put that lands before the PCM Source mux selects DSP (stale
- * ASP cache) passes here; the stream-start Main AMP POST_PMU
- * enforcement then still ends muted.
- */
-static int cs35l41_dig_vol_put(struct snd_kcontrol *kcontrol,
-			       struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	if (cs35l41_mute_gate_blocking(cs35l41)) {
-		cs35l41_mute_gate_force_muted(cs35l41);
-		return 0;
-	}
-	cs35l41->dsp.mute_gate_blocked = false;
-	return snd_soc_put_volsw_sx(kcontrol, ucontrol);
-}
-
 static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
-	/* SOC_SINGLE_SX_TLV equivalent with gated put (see
-	 * cs35l41_dig_vol_put); do not convert back to the macro
-	 * without keeping the gate in the put path. */
-	{ .iface = SNDRV_CTL_ELEM_IFACE_MIXER,
-	  .name = "Digital PCM Volume",
-	  .access = SNDRV_CTL_ELEM_ACCESS_TLV_READ |
-		    SNDRV_CTL_ELEM_ACCESS_READWRITE,
-	  .tlv.p = dig_vol_tlv,
-	  .info = snd_soc_info_volsw_sx,
-	  .get = snd_soc_get_volsw_sx,
-	  .put = cs35l41_dig_vol_put,
-	  .private_value = (unsigned long)&(struct soc_mixer_control)
-		{ .reg = CS35L41_AMP_DIG_VOL_CTRL,
-		  .rreg = CS35L41_AMP_DIG_VOL_CTRL,
-		  .shift = 3, .rshift = 3, .max = 0x4CF, .min = 0x391 } },
+	SOC_SINGLE_SX_TLV("Digital PCM Volume", CS35L41_AMP_DIG_VOL_CTRL, 3,
+			  0x4CF, 0x391, dig_vol_tlv),
 	SOC_SINGLE_TLV("AMP PCM Gain", CS35L41_AMP_GAIN_CTRL, 5, 0x14, 0,
 		       amp_gain_tlv),
 	SOC_SINGLE_EXT("AMP Enable Switch", SND_SOC_NOPM, 0, 1, 0,
@@ -3210,9 +3101,6 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Ready Mode", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_ready_mode_get,
 				cs35l41_dsp_ready_mode_put),
-			SOC_SINGLE_EXT("DSP Debug Mute Gate", SND_SOC_NOPM, 0, 1, 0,
-				cs35l41_dsp_mute_gate_get,
-				cs35l41_dsp_mute_gate_put),
 	SOC_SINGLE("GLOBAL_EN from GPIO Control", CS35L41_PWR_CTRL1, 8, 1, 0),
 	WM_ADSP2_PRELOAD_SWITCH("DSP1", 1),
 
@@ -3593,52 +3481,6 @@ static void cs35l41_pcm_source_event(struct cs35l41_private *cs35l41)
 		cs35l41->pcm_source_dsp, val);
 }
 
-/*
- * R4.8 mute-gate enforcement helpers.  The gate (DSP Debug Mute
- * Gate kcontrol, default CLOSED) must hold the amp output muted
- * on the DSP PCM path regardless of which path asks for unmute
- * or in which order paths run: MainAMP POST_PMU, the
- * Digital PCM Volume mixer put (same 0x6000 field), the
- * hibernate ctl-cache
- * rewrite (via the cs35l41_restore() tail) and the amp-reset
- * regcache_sync replay all funnel through
- * cs35l41_mute_gate_force_muted() below.  ASP source is never
- * gated; firmware load/mailbox/clock paths are untouched (only
- * the two hardware mute fields are forced).
- */
-static bool cs35l41_mute_gate_blocking(struct cs35l41_private *cs35l41)
-{
-	if (!cs35l41->dsp.mute_gate)
-		return false;
-	cs35l41_pcm_source_event(cs35l41);
-	return cs35l41->pcm_source_dsp;
-}
-
-/*
- * Force both hardware mute fields to their muted values through
- * regmap (so the regcache holds the muted values and a later
- * regcache_sync() replays muted, never a stale unmuted value):
- * AMP_DIG_VOL_CTRL (0x6000) bits [13:3] to the muted field
- * value (0x400 << 3) and AMP_OUT_MUTE bit4 to 1.
- * Caller must already have decided the gate is blocking via
- * cs35l41_mute_gate_blocking().  Logs once per transition into
- * the blocked state (the flag is cleared by any non-blocking
- * call site).
- */
-static void cs35l41_mute_gate_force_muted(struct cs35l41_private *cs35l41)
-{
-	regmap_update_bits(cs35l41->regmap, CS35L41_AMP_DIG_VOL_CTRL,
-			   0x7ff << 3, 0x400 << 3);
-	regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
-			   1 << CS35L41_AMP_MUTE_SHIFT,
-			   1 << CS35L41_AMP_MUTE_SHIFT);
-	if (!cs35l41->dsp.mute_gate_blocked) {
-		cs35l41->dsp.mute_gate_blocked = true;
-		dev_info(cs35l41->dev,
-			 "DSP mute gate blocking unmute\n");
-	}
-}
-
 static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 				  struct snd_kcontrol *kcontrol, int event)
 {
@@ -3681,19 +3523,8 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
 		/* R4.10 P4 readback only: GLOBAL_EN write/order above
 		 * and below unchanged. */
 		cs35l41_pll_diag_log(cs35l41, "post_global_en");
-		/* R4.8 mute gate: with the gate closed on the DSP
-		 * path, POST_PMU must not clear AMP_OUT_MUTE (stock
-		 * order) -- hold both hardware mute fields instead.
-		 * pcm_source_dsp was refreshed at entry to this
-		 * event; blocking() re-reads only while the gate is
-		 * closed.  GLOBAL_EN still powers the amp so
-		 * firmware/mailbox/clock behaviour is unchanged;
-		 * only audibility is held. */
-		if (cs35l41_mute_gate_blocking(cs35l41))
-			cs35l41_mute_gate_force_muted(cs35l41);
-		else
-			regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
-						1 << CS35L41_AMP_MUTE_SHIFT, 0);
+		regmap_update_bits(cs35l41->regmap, CS35L41_AMP_OUT_MUTE,
+				   1 << CS35L41_AMP_MUTE_SHIFT, 0);
 					cs35l41_diag_vpbr(cs35l41, "post_global_en");
 		regmap_update_bits(cs35l41->regmap, CS35L41_IRQ1_MASK1,
 					CS35L41_VPBR_FLAG_MASK, 0);
@@ -5306,18 +5137,6 @@ static int cs35l41_restore(struct cs35l41_private *cs35l41)
 		regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
 		    CS35L41_GLOBAL_FS_MASK,
 		    cs35l41->reset_cache.fs_cfg << CS35L41_GLOBAL_FS_SHIFT);
-
-	/* R4.8 mute gate: restore() is the common tail of both
-	 * hibernate exit (which rewrites the ctl-cache snapshot,
-	 * including AMP_DIG_VOL_CTRL 0x6000, just before calling
-	 * us) and amp-reset member restore (regcache_sync replay).
-	 * Re-assert both mute fields here, through regmap so the
-	 * cache also holds muted, whenever the gate is blocking.
-	 * Neither AMP_OUT_MUTE nor 0x6000 is written anywhere else
-	 * in restore(), so without this an unmuted snapshot/cache
-	 * value would survive restore behind the closed gate. */
-	if (cs35l41_mute_gate_blocking(cs35l41))
-		cs35l41_mute_gate_force_muted(cs35l41);
 
 	return 0;
 }

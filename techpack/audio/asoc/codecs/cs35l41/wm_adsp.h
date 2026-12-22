@@ -275,25 +275,6 @@ struct wm_adsp {
 	 * Ready Mode.
 	 */
 	bool ready_mode;
-	/* R4.7 safety gate, R4.8 completeness + final hardening:
-	 * 1 (default, gate CLOSED) = hold both hardware mute fields
-	 * muted whenever the amp PCM source is DSP -- enforced in
-	 * MainAMP POST_PMU, the Digital PCM Volume put, the
-	 * hibernate-exit restore tail and the
-	 * amp-reset regcache sync scrub (cs35l41.c mute-gate
-	 * helpers).  ASP source is never gated.  In this build the
-	 * gate is permanently closed: the "DSP Debug Mute Gate"
-	 * kcontrol put rejects 0 with -EPERM (logged once via
-	 * mute_gate_release_logged), writing 1 is idempotent, and
-	 * the field can never become false, so readback is always
-	 * 1 and no userspace path can open the gate. */
-	bool mute_gate;
-	/* Set while the gate is actively blocking an unmute, so the
-	 * block is logged once per transition into blocked state. */
-	bool mute_gate_blocked;
-	/* Set after the first rejected gate-open (0) write, so the
-	 * "release disabled" warning is logged only once. */
-	bool mute_gate_release_logged;
 	bool state_poll_work_init;
 	bool state_poll_active;
 	bool state_poll_summary_done;
