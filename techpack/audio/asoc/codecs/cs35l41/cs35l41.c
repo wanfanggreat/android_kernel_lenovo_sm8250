@@ -112,20 +112,6 @@ static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41);
 /* R4.8 mute-gate helpers (defined after cs35l41_pcm_source_event). */
 static bool cs35l41_mute_gate_blocking(struct cs35l41_private *cs35l41);
 static void cs35l41_mute_gate_force_muted(struct cs35l41_private *cs35l41);
-/* R4.12-P4 startup-order sequencer (defined after
- * cs35l41_dsp_load_ev below). */
-static void cs35l41_order_register(struct cs35l41_private *cs35l41);
-static void cs35l41_order_unregister(struct cs35l41_private *cs35l41);
-static void cs35l41_order_flush(struct cs35l41_private *cs35l41,
-				const char *reason);
-static bool cs35l41_order_should_defer(struct cs35l41_private *cs35l41);
-static void cs35l41_order_arrive(struct cs35l41_private *cs35l41,
-				 struct snd_soc_dapm_widget *w,
-				 struct snd_kcontrol *kcontrol);
-static bool cs35l41_order_worker_context(struct cs35l41_private *cs35l41,
-					 unsigned int *gen_out);
-static bool cs35l41_order_ticket_valid(struct cs35l41_private *cs35l41,
-				       unsigned int gen);
 
 /* R4.10 P4 PLL_FORCE_EN guarantee.  Effective force = runtime
  * kcontrol override when one has been pushed (DSP Debug Pll
@@ -218,14 +204,6 @@ static int cs35l41_dsp_power_ev(struct snd_soc_dapm_widget *w,
 			 cs35l41->dsp_power_cycle);
 		return 0;
 	case SND_SOC_DAPM_PRE_PMD:
-		/* R4.12-P4: a pending/queued deferred load belongs
-		 * to the dying stream; invalidate its ticket here
-		 * (earliest teardown hook for this amp).  The
-		 * ordered worker re-checks ticket validity at
-		 * entry and again before any mailbox send, so a
-		 * flushed ticket never executes a stale sequence.
-		 * Brief mutex only; no work is waited on here. */
-		cs35l41_order_flush(cs35l41, "pre_pmd");
 		if (cs35l41->halo_booted == false) {
 			/* Stock cs35l41_dsp_power_ev (0x103ac8) event 4:
 			 * cancel pending hibernate entry, wake the part if
@@ -528,40 +506,9 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 	bool cold_start = false;
 	enum cs35l41_cspl_mboxcmd mboxcmd;
 	int ret = 0;
-	/* R4.12-P4: true only when this call runs on the ordered
-	 * sequencer worker for a queued ticket (gen = its batch
-	 * generation); false on the DAPM thread. */
-	bool order_ticketed = false;
-	unsigned int order_gen = 0;
 
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
-		/* R4.12-P4 startup_order: in permuted modes the
-		 * DAPM callback only records this amp's arrival
-		 * (brief sequencer mutex, no waiting, no register
-		 * access) and returns; the whole load sequence
-		 * below (CORE_EN -> ready wait -> wait_ready ->
-		 * RESUME) then executes on the shared ordered
-		 * workqueue in the selected amp order.  Mode 0
-		 * (auto) and unknown-slot instances keep the
-		 * exact stock inline path.  The worker re-enters
-		 * this function with order_worker_task == current,
-		 * which cs35l41_order_worker_context() identifies. */
-		order_ticketed = cs35l41_order_worker_context(cs35l41,
-							      &order_gen);
-		if (order_ticketed &&
-		    !cs35l41_order_ticket_valid(cs35l41, order_gen)) {
-			dev_info(cs35l41->dev,
-				 "R4.12-P4 ORDEREXEC abort stale at entry amp=%d gen=%u cycle=%u ret=-ECANCELED\n",
-				 cs35l41->order_slot + 1, order_gen,
-				 cs35l41->dsp_power_cycle);
-			return -ECANCELED;
-		}
-		if (!order_ticketed &&
-		    cs35l41_order_should_defer(cs35l41)) {
-			cs35l41_order_arrive(cs35l41, w, kcontrol);
-			return 0;
-		}
 		cs35l41->dsp_power_cycle++;
 		cs35l41_pll_diag_log(cs35l41, "pre_core_en");
 		/* R4.6 state_poll: fresh timestamp set for this cycle so a
@@ -678,23 +625,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				    ret == -ETIMEDOUT && wait_first_ret == 0) {
 					unsigned int raw_sts = 0xFFFFFFFF;
 					int raw_sts_ret;
-
-					/* R4.12-P4: never send a mailbox
-					 * command for a ticket flushed
-					 * (PMD/reset/remove) while the
-					 * ordered worker was waiting. */
-					if (order_ticketed &&
-					    !cs35l41_order_ticket_valid(
-						    cs35l41, order_gen)) {
-						wm_adsp_state_poll_cancel(
-							&cs35l41->dsp);
-						dev_info(cs35l41->dev,
-							 "R4.12-P4 ORDEREXEC abort stale before NONE amp=%d gen=%u cycle=%u ret=-ECANCELED\n",
-							 cs35l41->order_slot + 1,
-							 order_gen,
-							 cs35l41->dsp_power_cycle);
-						return -ECANCELED;
-					}
 
 					ret = cs35l41_set_csplmboxcmd(cs35l41,
 						CSPL_MBOX_CMD_NONE, false, true);
@@ -850,20 +780,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 				}
 			}
 			/* R4.10-P3 startup_mode (end) */
-			/* R4.12-P4: last stale-ticket check before
-			 * the mailbox write.  Covers RESUME/REINIT and
-			 * the startup_mode=2 PAUSE-first send (same
-			 * site).  startup_mode=1 cold defer returned
-			 * above and never reaches here this cycle. */
-			if (order_ticketed &&
-			    !cs35l41_order_ticket_valid(cs35l41, order_gen)) {
-				wm_adsp_state_poll_cancel(&cs35l41->dsp);
-				dev_info(cs35l41->dev,
-					 "R4.12-P4 ORDEREXEC abort stale before RESUME amp=%d gen=%u cmd=%d cycle=%u ret=-ECANCELED\n",
-					 cs35l41->order_slot + 1, order_gen,
-					 mboxcmd, cs35l41->dsp_power_cycle);
-				return -ECANCELED;
-			}
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd, cold_start,
 						      false);
 			/* R4.10-P1: post-RESUME-return event anchor.
@@ -928,516 +844,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 }
 
 /*
- * R4.12-P4 startup-order sequencer (experiment only, default
- * mode 0 = exact stock inline path above).
- *
- * Problem: DAPM runs the four amps' DSP1 POST_PMU callbacks
- * sequentially in natural order on one thread, so nothing may
- * wait inside a DAPM callback for a later amp's callback.
- * Design: in modes 1..3 the DSP1 POST_PMU callback only
- * records its amp's arrival (per-amp ticket under the
- * sequencer mutex, which is a leaf lock: never held while
- * taking pwr_lock/regmap/DAPM locks, and the load path never
- * holds those while taking it, except the brief flush calls
- * noted at the amp-reset/hibernate sites where it is nested
- * for a flag update only) and returns 0 promptly.  When all
- * four amps arrived, or 300 ms after the first arrival
- * (partial-stream timeout), the arrived tickets are queued
- * on one ordered (single-threaded) workqueue in the selected
- * permutation.  Each ticket's work then re-enters
- * cs35l41_dsp_load_ev as the POST_PMU handler, so the actual
- * CORE_EN -> ready_mode wait -> wait_ready -> RESUME mailbox
- * sequence (not just its log lines) executes in that order,
- * one amp at a time.  Ticket validity (state + generation)
- * is re-checked at worker entry, at load entry, and again
- * immediately before each mailbox send (NONE probe and
- * RESUME/REINIT/PAUSE), so a ticket flushed by PMD/amp-reset/
- * hibernate/remove can never execute a stale send; a flush
- * landing mid-load aborts before the send (see report for
- * the residual CORE_EN-only window).  Re-entry for an amp
- * whose previous ticket is still queued/running is deferred
- * and re-registered by the worker on completion; duplicate
- * arrivals within one batch are counted once.
- *
- * Composition: the sequencer wraps the existing load path
- * unchanged, so ready_mode (1) waits inside the ordered
- * execution for that amp, and startup_mode=1 cold-defer
- * still defers that amp's RESUME to its next stream cycle
- * (which then forms a new ordered batch); startup_mode=2
- * PAUSE-first sends through the same checked site.
- * state_poll anchors are taken inside the worker execution
- * (begin/pre_core_en/post_core_en/pre_resume/resume_cmd), so
- * they timestamp actual CORE_EN/RESUME writes, not DAPM
- * arrival times.  Known deviation: Main AMP POST_PMU
- * (GLOBAL_EN/unmute attempt) still runs in natural DAPM
- * order after each amp's (now returning) callback, i.e.
- * before deferred CORE_EN/RESUME in permuted modes; the
- * mute gate stays closed throughout these experiments.
- *
- * Lifetime: this driver is built as DLKM modules
- * (audio_cirrus_cs35l41.ko, insmod at boot).  File-static
- * sequencer state is therefore tied to probe/remove, not
- * module init/exit: the shared ordered workqueue is created
- * by the first registered instance and destroyed by the
- * last unregister (via the shared-reset registry hooks in
- * cs35l41_reset_register/unregister, called from probe
- * end / both transport remove paths), after that instance's
- * own work is cancelled synchronously without holding the
- * sequencer lock.  Generation counters are never reset, so
- * a recreated workqueue after a full remove cannot collide
- * with a stale ticket generation.
- */
-#define CS35L41_ORDER_AMPS 4
-#define CS35L41_ORDER_TIMEOUT_MS 300
-#define CS35L41_ORDER_NONE 0
-#define CS35L41_ORDER_PENDING 1
-#define CS35L41_ORDER_QUEUED 2
-#define CS35L41_ORDER_EXECUTING 3
-#define CS35L41_ORDER_CANCELLED 4
-
-/* Permutation rows indexed by startup_order mode (0-based amp
- * slots); mode 0 never dispatches (inline path). */
-static const int cs35l41_order_permutation[4][CS35L41_ORDER_AMPS] = {
-	{0, 1, 2, 3}, /* 0: unused */
-	{0, 1, 2, 3}, /* 1: SPK1->2->3->4 */
-	{3, 2, 1, 0}, /* 2: SPK4->3->2->1 */
-	{1, 3, 0, 2}, /* 3: SPK2->4->1->3 */
-};
-
-struct cs35l41_order_seq_state {
-	struct workqueue_struct *wq;
-	struct delayed_work timeout_work;
-	bool timeout_inited;
-	int refcount;
-	int global_mode;
-	unsigned int generation;
-	bool batch_active;
-	int batch_mode;
-	unsigned int batch_gen;
-	ktime_t batch_start;
-	struct cs35l41_private *tickets[CS35L41_ORDER_AMPS];
-	int arrival_order[CS35L41_ORDER_AMPS];
-	int n_arrived;
-};
-
-static DEFINE_MUTEX(cs35l41_order_lock);
-static struct cs35l41_order_seq_state cs35l41_order_seq;
-
-static void cs35l41_order_remove_from_arrival_locked(int slot)
-{
-	struct cs35l41_order_seq_state *seq = &cs35l41_order_seq;
-	int i;
-
-	for (i = 0; i < seq->n_arrived; i++) {
-		if (seq->arrival_order[i] != slot)
-			continue;
-		memmove(&seq->arrival_order[i], &seq->arrival_order[i + 1],
-			(seq->n_arrived - i - 1) * sizeof(int));
-		seq->n_arrived--;
-		break;
-	}
-}
-
-/* Sequencer lock held.  Queue arrived tickets in the latched
- * batch permutation (arrival order for mode 0, unreachable in
- * practice), filtered to arrived amps so a partial timeout
- * batch keeps the relative permuted order of its subset. */
-static void cs35l41_order_dispatch_locked(const char *trigger)
-{
-	struct cs35l41_order_seq_state *seq = &cs35l41_order_seq;
-	int slots[CS35L41_ORDER_AMPS];
-	int n_slots = 0;
-	int i, pos;
-
-	if (!seq->batch_active || !seq->wq)
-		return;
-
-	if (seq->batch_mode >= 1 && seq->batch_mode <= 3) {
-		for (i = 0; i < CS35L41_ORDER_AMPS; i++) {
-			int slot = cs35l41_order_permutation[seq->batch_mode][i];
-
-			if (seq->tickets[slot])
-				slots[n_slots++] = slot;
-		}
-	} else {
-		for (i = 0; i < seq->n_arrived; i++)
-			slots[n_slots++] = seq->arrival_order[i];
-	}
-
-	for (pos = 0; pos < n_slots; pos++) {
-		int slot = slots[pos];
-		struct cs35l41_private *inst = seq->tickets[slot];
-
-		if (!inst)
-			continue;
-		seq->tickets[slot] = NULL;
-		inst->order_state = CS35L41_ORDER_QUEUED;
-		inst->order_work_active = true;
-		queue_work(seq->wq, &inst->order_work);
-		dev_info(inst->dev,
-			 "R4.12-P4 ORDEREXEC queued amp=%d gen=%u mode=%u pos=%d/%d trigger=%s\n",
-			 slot + 1, inst->order_gen, seq->batch_mode,
-			 pos + 1, n_slots, trigger);
-	}
-	seq->batch_active = false;
-	seq->n_arrived = 0;
-	memset(seq->tickets, 0, sizeof(seq->tickets));
-	memset(seq->arrival_order, 0, sizeof(seq->arrival_order));
-	cancel_delayed_work(&seq->timeout_work);
-}
-
-static void cs35l41_order_timeout_fn(struct work_struct *work)
-{
-	struct cs35l41_order_seq_state *seq = &cs35l41_order_seq;
-	s64 elapsed_ms;
-
-	mutex_lock(&cs35l41_order_lock);
-	if (seq->batch_active && seq->n_arrived > 0) {
-		/* cancel_delayed_work() (non-sync, used under this
-		 * lock) cannot stop a handler that is already
-		 * running and blocked on this mutex; such a stale
-		 * handler must not dispatch a just-started next
-		 * batch early.  Re-arm for the remainder instead:
-		 * only a handler firing >= timeout after its batch
-		 * start dispatches. */
-		elapsed_ms = (s64)ktime_to_ms(
-			ktime_sub(ktime_get(), seq->batch_start));
-		if (elapsed_ms < CS35L41_ORDER_TIMEOUT_MS) {
-			mod_delayed_work(seq->wq, &seq->timeout_work,
-					 msecs_to_jiffies(
-						 CS35L41_ORDER_TIMEOUT_MS -
-						 elapsed_ms));
-		} else {
-			cs35l41_order_dispatch_locked("timeout300ms");
-		}
-	}
-	mutex_unlock(&cs35l41_order_lock);
-}
-
-/* True only on the ordered worker thread executing this
- * instance's queued ticket (EXECUTING, or CANCELLED after the
- * worker snapshot; the strict validity check below then
- * aborts before any send). */
-static bool cs35l41_order_worker_context(struct cs35l41_private *cs35l41,
-					 unsigned int *gen_out)
-{
-	bool ret = false;
-
-	mutex_lock(&cs35l41_order_lock);
-	if (cs35l41->order_worker_task == current &&
-	    (cs35l41->order_state == CS35L41_ORDER_EXECUTING ||
-	     cs35l41->order_state == CS35L41_ORDER_CANCELLED)) {
-		*gen_out = cs35l41->order_gen;
-		ret = true;
-	}
-	mutex_unlock(&cs35l41_order_lock);
-	return ret;
-}
-
-static bool cs35l41_order_ticket_valid(struct cs35l41_private *cs35l41,
-				       unsigned int gen)
-{
-	bool ret = false;
-
-	mutex_lock(&cs35l41_order_lock);
-	if (cs35l41->order_worker_task == current &&
-	    cs35l41->order_state == CS35L41_ORDER_EXECUTING &&
-	    cs35l41->order_gen == gen)
-		ret = true;
-	mutex_unlock(&cs35l41_order_lock);
-	return ret;
-}
-
-static bool cs35l41_order_should_defer(struct cs35l41_private *cs35l41)
-{
-	struct cs35l41_order_seq_state *seq = &cs35l41_order_seq;
-	bool ret = false;
-
-	mutex_lock(&cs35l41_order_lock);
-	if (!cs35l41->order_gone && cs35l41->order_slot >= 0 &&
-	    cs35l41->order_slot < CS35L41_ORDER_AMPS && seq->wq &&
-	    (seq->global_mode != 0 || seq->batch_active))
-		ret = true;
-	mutex_unlock(&cs35l41_order_lock);
-	return ret;
-}
-
-/* Sequencer lock held.  Ticket-minting core shared by the DAPM
- * arrival path (cs35l41_order_arrive below) and the worker
- * completion path: the latter must re-register a deferred
- * re-entry in the same critical section that ends the finished
- * ticket, so a concurrent flush either runs first (completion
- * then sees CANCELLED / no deferred flag and drops it) or runs
- * after (and cancels the fresh ticket) — never in between
- * (R4.12-P4 MF-1). */
-static void cs35l41_order_arrive_locked(struct cs35l41_private *cs35l41,
-					struct snd_soc_dapm_widget *w,
-					struct snd_kcontrol *kcontrol)
-{
-	struct cs35l41_order_seq_state *seq = &cs35l41_order_seq;
-	int slot = cs35l41->order_slot;
-
-	if (cs35l41->order_gone || slot < 0 ||
-	    slot >= CS35L41_ORDER_AMPS || !seq->wq)
-		return;
-	if (cs35l41->order_state == CS35L41_ORDER_PENDING) {
-		dev_info(cs35l41->dev,
-			 "R4.12-P4 ORDERARRIVE duplicate ignored amp=%d gen=%u cycle=%u\n",
-			 slot + 1, cs35l41->order_gen,
-			 cs35l41->dsp_power_cycle);
-		return;
-	}
-	if (cs35l41->order_work_active) {
-		cs35l41->order_deferred_again = true;
-		cs35l41->order_widget = w;
-		cs35l41->order_kcontrol = kcontrol;
-		dev_info(cs35l41->dev,
-			 "R4.12-P4 ORDERARRIVE re-entry deferred amp=%d prev_gen=%u cycle=%u\n",
-			 slot + 1, cs35l41->order_gen,
-			 cs35l41->dsp_power_cycle);
-		return;
-	}
-	if (!seq->batch_active) {
-		seq->batch_active = true;
-		seq->batch_mode = seq->global_mode;
-		seq->generation++;
-		seq->batch_gen = seq->generation;
-		seq->batch_start = ktime_get();
-		seq->n_arrived = 0;
-		memset(seq->tickets, 0, sizeof(seq->tickets));
-		memset(seq->arrival_order, 0, sizeof(seq->arrival_order));
-		mod_delayed_work(seq->wq, &seq->timeout_work,
-				 msecs_to_jiffies(CS35L41_ORDER_TIMEOUT_MS));
-	}
-	cs35l41->order_gen = seq->batch_gen;
-	cs35l41->order_state = CS35L41_ORDER_PENDING;
-	cs35l41->order_widget = w;
-	cs35l41->order_kcontrol = kcontrol;
-	seq->tickets[slot] = cs35l41;
-	seq->arrival_order[seq->n_arrived++] = slot;
-	dev_info(cs35l41->dev,
-		 "R4.12-P4 ORDERARRIVE amp=%d gen=%u mode=%u arrived=%d/%d cycle=%u\n",
-		 slot + 1, cs35l41->order_gen, seq->batch_mode,
-		 seq->n_arrived, CS35L41_ORDER_AMPS,
-		 cs35l41->dsp_power_cycle);
-	if (seq->n_arrived == CS35L41_ORDER_AMPS)
-		cs35l41_order_dispatch_locked("all4");
-}
-
-static void cs35l41_order_arrive(struct cs35l41_private *cs35l41,
-				 struct snd_soc_dapm_widget *w,
-				 struct snd_kcontrol *kcontrol)
-{
-	mutex_lock(&cs35l41_order_lock);
-	cs35l41_order_arrive_locked(cs35l41, w, kcontrol);
-	mutex_unlock(&cs35l41_order_lock);
-}
-
-static void cs35l41_order_work_fn(struct work_struct *work)
-{
-	struct cs35l41_private *cs35l41 =
-		container_of(work, struct cs35l41_private, order_work);
-	struct snd_soc_dapm_widget *w = NULL;
-	struct snd_kcontrol *kcontrol = NULL;
-	struct snd_soc_dapm_widget *again_w = NULL;
-	struct snd_kcontrol *again_kcontrol = NULL;
-	unsigned int gen = 0;
-	bool again = false;
-	bool was_executing = false;
-	bool stale = false;
-	int ret = 0;
-
-	mutex_lock(&cs35l41_order_lock);
-	gen = cs35l41->order_gen;
-	if (cs35l41->order_state != CS35L41_ORDER_QUEUED) {
-		stale = true;
-	} else {
-		cs35l41->order_state = CS35L41_ORDER_EXECUTING;
-		cs35l41->order_worker_task = current;
-		w = cs35l41->order_widget;
-		kcontrol = cs35l41->order_kcontrol;
-	}
-	mutex_unlock(&cs35l41_order_lock);
-
-	if (stale) {
-		dev_info(cs35l41->dev,
-			 "R4.12-P4 ORDEREXEC skip stale amp=%d gen=%u\n",
-			 cs35l41->order_slot + 1, gen);
-	} else {
-		ret = cs35l41_dsp_load_ev(w, kcontrol,
-					  SND_SOC_DAPM_POST_PMU);
-		dev_info(cs35l41->dev,
-			 "R4.12-P4 ORDEREXEC done amp=%d gen=%u ret=%d cycle=%u\n",
-			 cs35l41->order_slot + 1, gen, ret,
-			 cs35l41->dsp_power_cycle);
-	}
-
-	/* R4.12-P4 MF-1: completion and deferred re-registration
-	 * are one critical section.  The deferred ticket is
-	 * re-minted (arrive_locked) here, still under the lock,
-	 * only when the just-finished ticket was EXECUTING and a
-	 * re-entry was deferred during it.  A flush racing this
-	 * section either ran first (state CANCELLED, deferred
-	 * flag cleared by flush: no mint) or runs after the mint
-	 * (cancels the fresh ticket).  Dropping the flag in all
-	 * other cases prevents a stale deferred cycle from being
-	 * consumed by a later ticket's completion. */
-	mutex_lock(&cs35l41_order_lock);
-	if (cs35l41->order_gen == gen &&
-	    cs35l41->order_state != CS35L41_ORDER_PENDING) {
-		was_executing =
-			cs35l41->order_state == CS35L41_ORDER_EXECUTING;
-		cs35l41->order_state = CS35L41_ORDER_NONE;
-		cs35l41->order_worker_task = NULL;
-		again = was_executing && cs35l41->order_deferred_again;
-	}
-	cs35l41->order_deferred_again = false;
-	cs35l41->order_work_active = false;
-	if (again) {
-		again_w = cs35l41->order_widget;
-		again_kcontrol = cs35l41->order_kcontrol;
-		cs35l41_order_arrive_locked(cs35l41, again_w,
-					    again_kcontrol);
-	} else {
-		cs35l41->order_widget = NULL;
-		cs35l41->order_kcontrol = NULL;
-	}
-	mutex_unlock(&cs35l41_order_lock);
-}
-
-static void cs35l41_order_flush(struct cs35l41_private *cs35l41,
-				const char *reason)
-{
-	struct cs35l41_order_seq_state *seq = &cs35l41_order_seq;
-	int slot = cs35l41->order_slot;
-	int was_state;
-	int arrived_after;
-	unsigned int gen;
-
-	mutex_lock(&cs35l41_order_lock);
-	was_state = cs35l41->order_state;
-	gen = cs35l41->order_gen;
-	if (slot >= 0 && slot < CS35L41_ORDER_AMPS &&
-	    seq->tickets[slot] == cs35l41) {
-		seq->tickets[slot] = NULL;
-		cs35l41_order_remove_from_arrival_locked(slot);
-	}
-	if (was_state == CS35L41_ORDER_PENDING ||
-	    was_state == CS35L41_ORDER_QUEUED ||
-	    was_state == CS35L41_ORDER_EXECUTING) {
-		cs35l41->order_state = CS35L41_ORDER_CANCELLED;
-		/* R4.12-P4 MF-1: cancel any re-entry deferred
-		 * during this ticket in the same critical section,
-		 * so worker completion cannot resurrect it after
-		 * teardown (completion also only re-registers
-		 * from EXECUTING, see cs35l41_order_work_fn). */
-		cs35l41->order_deferred_again = false;
-	}
-	if (seq->batch_active && seq->n_arrived == 0) {
-		seq->batch_active = false;
-		cancel_delayed_work(&seq->timeout_work);
-	}
-	arrived_after = seq->n_arrived;
-	mutex_unlock(&cs35l41_order_lock);
-
-	if (was_state != CS35L41_ORDER_NONE)
-		dev_info(cs35l41->dev,
-			 "R4.12-P4 ORDERFLUSH amp=%d gen=%u was_state=%d reason=%s arrived_after=%d\n",
-			 slot + 1, gen, was_state, reason, arrived_after);
-}
-
-static void cs35l41_order_register(struct cs35l41_private *cs35l41)
-{
-	struct cs35l41_order_seq_state *seq = &cs35l41_order_seq;
-	struct workqueue_struct *wq = NULL;
-	bool have_wq;
-	int refcount, mode;
-
-	mutex_lock(&cs35l41_order_lock);
-	have_wq = seq->wq != NULL;
-	mutex_unlock(&cs35l41_order_lock);
-	if (!have_wq) {
-		wq = alloc_ordered_workqueue("cs35l41_order",
-					     WQ_FREEZABLE | WQ_MEM_RECLAIM);
-		if (!wq)
-			dev_warn(cs35l41->dev,
-				 "R4.12-P4 startup-order workqueue allocation failed; order modes fall back to inline\n");
-	}
-	mutex_lock(&cs35l41_order_lock);
-	if (wq && !seq->wq) {
-		seq->wq = wq;
-		INIT_DELAYED_WORK(&seq->timeout_work,
-				  cs35l41_order_timeout_fn);
-		seq->timeout_inited = true;
-	} else if (wq) {
-		destroy_workqueue(wq);
-	}
-	seq->refcount++;
-	have_wq = seq->wq != NULL;
-	refcount = seq->refcount;
-	mode = seq->global_mode;
-	mutex_unlock(&cs35l41_order_lock);
-
-	dev_info(cs35l41->dev,
-		 "R4.12-P4 ORDER register amp=%d slot=%d refcount=%d wq=%d global_mode=%d\n",
-		 cs35l41->order_slot + 1, cs35l41->order_slot, refcount,
-		 have_wq ? 1 : 0, mode);
-}
-
-static void cs35l41_order_unregister(struct cs35l41_private *cs35l41)
-{
-	struct cs35l41_order_seq_state *seq = &cs35l41_order_seq;
-	struct workqueue_struct *wq = NULL;
-	bool was_timeout = false;
-	bool last = false;
-	int slot = cs35l41->order_slot;
-
-	mutex_lock(&cs35l41_order_lock);
-	if (slot >= 0 && slot < CS35L41_ORDER_AMPS &&
-	    seq->tickets[slot] == cs35l41) {
-		seq->tickets[slot] = NULL;
-		cs35l41_order_remove_from_arrival_locked(slot);
-	}
-	if (cs35l41->order_state == CS35L41_ORDER_PENDING ||
-	    cs35l41->order_state == CS35L41_ORDER_QUEUED ||
-	    cs35l41->order_state == CS35L41_ORDER_EXECUTING)
-		cs35l41->order_state = CS35L41_ORDER_CANCELLED;
-	cs35l41->order_gone = true;
-	if (seq->refcount > 0)
-		seq->refcount--;
-	if (seq->refcount == 0) {
-		last = true;
-		was_timeout = seq->timeout_inited;
-		wq = seq->wq;
-		seq->wq = NULL;
-		seq->batch_active = false;
-		seq->n_arrived = 0;
-		memset(seq->tickets, 0, sizeof(seq->tickets));
-		memset(seq->arrival_order, 0, sizeof(seq->arrival_order));
-	}
-	mutex_unlock(&cs35l41_order_lock);
-
-	/* No sequencer lock held here: a running worker may need
-	 * it for its validity checks/completion.  Waits for this
-	 * instance's running ordered load (bounded by the load
-	 * path waits) or dequeues its queued work unrun. */
-	cancel_work_sync(&cs35l41->order_work);
-
-	if (last && wq) {
-		if (was_timeout)
-			cancel_delayed_work_sync(&seq->timeout_work);
-		destroy_workqueue(wq);
-		mutex_lock(&cs35l41_order_lock);
-		if (!seq->wq)
-			seq->timeout_inited = false;
-		mutex_unlock(&cs35l41_order_lock);
-	}
-	dev_info(cs35l41->dev,
-		 "R4.12-P4 ORDER unregister amp=%d slot=%d last=%d\n",
-		 slot + 1, slot, last ? 1 : 0);
-}
-
-/*
  * Control registers cached on hibernate entry and rewritten on
  * exit (stock cs35l41_ctl_cache_regs, .rodata 0x10c1b8:
  * 0x4c00,0x4c40,0x4c44,0x4c20,0x4c24,0x4c28,0x4c2c,0x4810,0x6c04,
@@ -1472,12 +878,6 @@ static int cs35l41_enter_hibernate(struct cs35l41_private *cs35l41)
 
 	if (cs35l41->hibernate_state == CS35L41_HIBERNATE_STANDBY)
 		return 0;
-
-	/* R4.12-P4: hibernate freezes this core; a deferred
-	 * ordered load for the pre-hibernate stream must not
-	 * execute against the frozen part.  Sequencer lock is a
-	 * leaf here (caller holds hb_lock). */
-	cs35l41_order_flush(cs35l41, "hibernate_enter");
 
 	for (i = 0; i < CS35L41_CTRL_CACHE_SIZE; i++)
 		regmap_read(cs35l41->regmap, cs35l41_ctl_cache_regs[i],
@@ -1916,6 +1316,40 @@ static int cs35l41_dsp_startup_mode_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
+/* R4.13-K2: "DSP Debug Startup Order" kept as an inert node for
+ * exp-tool compatibility after removing the R4.12-P4 sequencer.
+ * Get always returns 0 (natural order); put accepts 0 and
+ * rejects 1..3. Stores no state.
+ */
+static bool cs35l41_startup_order_warned;
+
+static int cs35l41_dsp_startup_order_get(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] = 0;
+
+	return 0;
+}
+
+static int cs35l41_dsp_startup_order_put(struct snd_kcontrol *kcontrol,
+					struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component =
+		snd_soc_kcontrol_component(kcontrol);
+	struct cs35l41_private *cs35l41 =
+		snd_soc_component_get_drvdata(component);
+	long v = ucontrol->value.integer.value[0];
+
+	if (v == 0)
+		return 0;
+	if (!cs35l41_startup_order_warned) {
+		cs35l41_startup_order_warned = true;
+		dev_warn(cs35l41->dev,
+			 "startup order control removed; natural order only\n");
+	}
+	return -EINVAL;
+}
+
 static int cs35l41_dsp_w1_prewrite_get(struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
 {
@@ -2220,54 +1654,6 @@ static int cs35l41_dsp_ready_mode_put(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
-/* R4.12-P4 startup_order */
-static int cs35l41_dsp_startup_order_get(struct snd_kcontrol *kcontrol,
-					 struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp_startup_order;
-
-	return 0;
-}
-
-/*
- * R4.12-P4 startup_order: 0 = auto (R4.11 natural inline
- * order, default), 1 = SPK1->2->3->4, 2 = SPK4->3->2->1,
- * 3 = SPK2->4->1->3.  The per-instance value is what this
- * control reads back; any instance's put also updates the
- * shared sequencer mode (the exp tool pushes the same value
- * to all four amps), which is latched as batch_mode by the
- * first arrival of each batch, so a change mid-batch applies
- * to the next batch only.  Instances with unknown DT slot
- * (order_slot < 0, not this platform) never defer.
- */
-static int cs35l41_dsp_startup_order_put(struct snd_kcontrol *kcontrol,
-					 struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	long v = ucontrol->value.integer.value[0];
-	bool batch_active;
-
-	if (v < 0 || v > 3)
-		return -EINVAL;
-	cs35l41->dsp_startup_order = v;
-	mutex_lock(&cs35l41_order_lock);
-	cs35l41_order_seq.global_mode = v;
-	batch_active = cs35l41_order_seq.batch_active;
-	mutex_unlock(&cs35l41_order_lock);
-	dev_info(cs35l41->dev,
-		 "DSP debug startup_order=%ld amp=%d (applies next batch) batch_active=%d\n",
-		 v, cs35l41->order_slot + 1, batch_active ? 1 : 0);
-	return 0;
-}
-
 static int cs35l41_dsp_mute_gate_get(struct snd_kcontrol *kcontrol,
 					struct snd_ctl_elem_value *ucontrol)
 {
@@ -2539,11 +1925,6 @@ static void cs35l41_reset_register(struct cs35l41_private *cs35l41)
 	}
 	mutex_unlock(&cs35l41_reset_lock);
 
-	/* R4.12-P4: register with the shared startup-order
-	 * sequencer at the same probe-end point (refcounted
-	 * shared workqueue creation; see cs35l41_order_register). */
-	cs35l41_order_register(cs35l41);
-
 	if (i == CS35L41_MAX_RESET_INSTANCES)
 		dev_warn(cs35l41->dev,
 			 "Shared-reset registry full; group reset limited\n");
@@ -2561,15 +1942,6 @@ void cs35l41_reset_unregister(struct cs35l41_private *cs35l41)
 		}
 	}
 	mutex_unlock(&cs35l41_reset_lock);
-
-	/* R4.12-P4: counterpart of the register hook above;
-	 * cancels this instance's ordered work synchronously
-	 * and destroys the shared workqueue on the last
-	 * instance.  Called from both transport remove paths
-	 * before component unregistration, so no ordered worker
-	 * can touch this instance (or its DAPM widget snapshot)
-	 * after remove proceeds. */
-	cs35l41_order_unregister(cs35l41);
 }
 
 /*
@@ -2755,11 +2127,6 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 		 * deferred cold RESUME is abandoned (all group
 		 * members, like the state cleared above). */
 		member->cold_pending_resume = false;
-		/* R4.12-P4: same for any pending/queued ordered
-		 * load ticket of this member.  Sequencer lock is
-		 * a leaf under pwr_lock here (no path holds it
-		 * while taking pwr_lock), so this cannot cycle. */
-		cs35l41_order_flush(member, "amp_reset");
 
 		if (reset_gpio) {
 			regcache_cache_only(member->regmap, true);
@@ -3809,6 +3176,10 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Startup Mode", SND_SOC_NOPM, 0, 2, 0,
 				cs35l41_dsp_startup_mode_get,
 				cs35l41_dsp_startup_mode_put),
+			/* R4.13-K2 inert (sequencer removed); always reads 0 */
+			SOC_SINGLE_EXT("DSP Debug Startup Order", SND_SOC_NOPM, 0, 3, 0,
+				cs35l41_dsp_startup_order_get,
+				cs35l41_dsp_startup_order_put),
 			SOC_SINGLE_EXT("DSP Debug W1 Prewrite", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_w1_prewrite_get,
 				cs35l41_dsp_w1_prewrite_put),
@@ -3839,10 +3210,6 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 			SOC_SINGLE_EXT("DSP Debug Ready Mode", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_ready_mode_get,
 				cs35l41_dsp_ready_mode_put),
-			/* R4.12-P4 startup_order */
-			SOC_SINGLE_EXT("DSP Debug Startup Order", SND_SOC_NOPM, 0, 3, 0,
-				cs35l41_dsp_startup_order_get,
-				cs35l41_dsp_startup_order_put),
 			SOC_SINGLE_EXT("DSP Debug Mute Gate", SND_SOC_NOPM, 0, 1, 0,
 				cs35l41_dsp_mute_gate_get,
 				cs35l41_dsp_mute_gate_put),
@@ -6071,7 +5438,6 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	cs35l41->fast_switch_file_idx = 0;
 	cs35l41->reload_tuning = false;
 	INIT_WORK(&cs35l41->restart_work, cs35l41_restart_work);
-	INIT_WORK(&cs35l41->order_work, cs35l41_order_work_fn);
 	mutex_init(&cs35l41->hb_lock);
 	INIT_DELAYED_WORK(&cs35l41->hibernate_work,
 	      cs35l41_hibernate_work);
@@ -6083,31 +5449,6 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	 * Lenovo flow (cold RESUME in the same DSP1 POST_PMU). */
 	cs35l41->dsp_startup_mode = 0;
 	cs35l41->cold_pending_resume = false;
-	/* R4.12-P4 startup_order: default 0 = auto/natural.
-	 * Amp slot (0 = SPK1 .. 3 = SPK4) comes from the DT
-	 * reg (I2C address 0x40..0x43 on this platform, where
-	 * @40/@41/@42/@43 carry the spk1..spk4 fast-switch
-	 * files in the DTS); anything else leaves the slot
-	 * unknown (-1) and this instance bypasses the
-	 * sequencer (inline stock path). */
-	cs35l41->dsp_startup_order = 0;
-	cs35l41->order_slot = -1;
-	cs35l41->order_gen = 0;
-	cs35l41->order_state = CS35L41_ORDER_NONE;
-	cs35l41->order_work_active = false;
-	cs35l41->order_deferred_again = false;
-	cs35l41->order_gone = false;
-	cs35l41->order_worker_task = NULL;
-	cs35l41->order_widget = NULL;
-	cs35l41->order_kcontrol = NULL;
-	if (cs35l41->dev && cs35l41->dev->of_node) {
-		u32 reg;
-
-		if (of_property_read_u32(cs35l41->dev->of_node, "reg",
-					 &reg) == 0 &&
-		    reg >= 0x40 && reg <= 0x43)
-			cs35l41->order_slot = reg - 0x40;
-	}
 	/* -1 sentinels for the restore() guards (stock inits these
 	 * to -1 for B2; unify for all revisions so restore() never
 	 * programs an unset cached field).
