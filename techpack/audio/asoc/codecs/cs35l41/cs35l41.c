@@ -944,10 +944,10 @@ static int cs35l41_amp_reset_member_restore(
 	} while (!(val & CS35L41_OTP_BOOT_DONE));
 
 	/* R4.10 P4: scrub the cached PLL_CLK_CTRL bit16 to the
-	 * effective value (cache-only window) so the
+	 * build default (cache-only window) so the
 	 * regcache_sync() replay below can never
-	 * resurrect 0x10370 after a reset pulse when effective
-	 * force is 0.  cs35l41_restore()/set_pdata re-applies the
+	 * resurrect 0x10370 after a reset pulse when the build
+	 * default force is 0.  cs35l41_restore()/set_pdata re-applies the
 	 * same mask to hardware right after the sync. */
 	regcache_cache_only(cs35l41->regmap, true);
 	cs35l41_pll_bit16_apply(cs35l41);
@@ -3846,7 +3846,7 @@ static int cs35l41_restore(struct cs35l41_private *cs35l41)
 		    CS35L41_PLL_CLK_EN_MASK,
 		    1 << CS35L41_PLL_CLK_EN_SHIFT);
 		/* R4.10 P4: the six writes above preserve bit16;
-		 * mask it to effective here so restore is
+		 * mask it to the build default here so restore is
 		 * self-guaranteeing even if set_pdata above failed
 		 * early.  No-op when it already matches. */
 		cs35l41_pll_bit16_apply(cs35l41);
