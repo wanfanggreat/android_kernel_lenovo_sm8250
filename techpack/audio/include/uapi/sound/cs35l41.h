@@ -85,8 +85,6 @@ struct cs35l41_private {
 	struct workqueue_struct *hibernate_wq;
 	struct mutex hb_lock;
 	unsigned int ctl_cache[CS35L41_CTRL_CACHE_SIZE];
-	/* Last CSPL mailbox status read (0..3, -1 = unknown). */
-	int cspl_sts_last;
 	/*
 	 * Stream/clock parameters cached by hw_params/set_dai_fmt/
 	 * set_sysclk so cs35l41_restore() can re-apply them after a
@@ -102,10 +100,6 @@ struct cs35l41_private {
 		int slave_mode;
 		int fs_cfg;
 	} reset_cache;
-	/* Amp fault accounting for the read-only status controls. */
-	unsigned int fault_count;
-	unsigned int fault_last_mask;
-	unsigned int fault_last_code;
 	struct work_struct restart_work;
 	bool bus_spi;
 	bool fast_switch_en;

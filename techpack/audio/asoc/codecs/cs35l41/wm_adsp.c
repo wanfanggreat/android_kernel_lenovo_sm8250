@@ -4382,7 +4382,6 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 					  ret);
 			else {
 				dsp->cal_z_valid = false;
-				dsp->cal_pushed = true;
 			}
 		}
 
@@ -4396,7 +4395,6 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 					  ret);
 			else {
 				dsp->cal_status_valid = false;
-				dsp->cal_pushed = true;
 			}
 		}
 
@@ -4410,7 +4408,6 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 					  ret);
 			else {
 				dsp->cal_chksum_valid = false;
-				dsp->cal_pushed = true;
 			}
 		}
 
@@ -4431,7 +4428,6 @@ static int wm_halo_apply_calibration(struct snd_soc_dapm_widget *w)
 					  ret);
 			else {
 				dsp->ambient_valid = false;
-				dsp->cal_pushed = true;
 			}
 		} else {
 			adsp_dbg(dsp,

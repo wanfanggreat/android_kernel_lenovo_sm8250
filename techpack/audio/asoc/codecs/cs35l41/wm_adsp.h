@@ -113,8 +113,6 @@ struct wm_adsp {
 	bool ambient_valid;
 	bool cal_status_valid;
 	bool cal_chksum_valid;
-	/* Set once any staged calibration value has been pushed. */
-	bool cal_pushed;
 	int block_bypass;
 	unsigned int base_sysinfo;
 	unsigned int sysclk_reg;
