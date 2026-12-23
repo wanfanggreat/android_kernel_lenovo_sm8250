@@ -200,8 +200,7 @@ cs35l41_cspl_cmd_for_status[CSPL_MBOX_STS_RDY_FOR_REINIT + 1] = {
  * Bus errors do not abort the wait, but the last real error is
  * returned; a status that stays illegal returns -ETIMEDOUT.
  * *sts_out always receives the last raw value read (stays
- * 0xFFFFFFFF when no read ever succeeded).  Illegal values are
- * never cached into cspl_sts_last here.  Callers: DAPM event
+ * 0xFFFFFFFF when no read ever succeeded).  Callers: DAPM event
  * context only (never IRQ or mixer-get paths).
  */
 static int cs35l41_cspl_wait_ready(struct cs35l41_private *cs35l41,
@@ -293,7 +292,6 @@ static int cs35l41_dsp_load_ev(struct snd_soc_dapm_widget *w,
 					fw_status, ret);
 				return ret;
 			}
-			cs35l41->cspl_sts_last = fw_status;
 			mboxcmd = cs35l41_cspl_cmd_for_status[fw_status];
 			ret = cs35l41_set_csplmboxcmd(cs35l41, mboxcmd);
 			if (ret) {
@@ -906,7 +904,6 @@ static int cs35l41_amp_reset(struct cs35l41_private *cs35l41)
 		member->halo_booted = false;
 		member->dsp.booted = false;
 		member->dsp.running = false;
-		member->cspl_sts_last = -1;
 
 		if (reset_gpio) {
 			regcache_cache_only(member->regmap, true);
@@ -1524,15 +1521,13 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 					"Failed to read CSPL_MBOX_STS (DSP_MBOX_2, 0x13004): %d\n",
 					sts_ret);
 			} else {
-				if (final_sts <= CSPL_MBOX_STS_HIBERNATE)
-					cs35l41->cspl_sts_last = final_sts;
 				if (!matched)
 					dev_err(cs35l41->dev,
 						"Failed to set mailbox(cmd: %u, dsp_mbox_2_cspl_mbox_sts_0x13004: %u)\n",
 						cmd, final_sts);
 			}
 		} else {
-			/* ACK timed out: one status read for cache and
+			/* ACK timed out: one status read for
 			 * diagnostics; a matching status must not turn
 			 * this into success. */
 			sts_ret = regmap_read(cs35l41->regmap,
@@ -1543,8 +1538,6 @@ static int cs35l41_set_csplmboxcmd(struct cs35l41_private *cs35l41,
 					sts_ret);
 			} else {
 				final_sts = sts;
-				if (sts <= CSPL_MBOX_STS_HIBERNATE)
-					cs35l41->cspl_sts_last = sts;
 				if (!cs35l41_is_csplmboxsts_correct(
 						cmd,
 						(enum cs35l41_cspl_mboxstate)sts))
@@ -1885,23 +1878,6 @@ static int cs35l41_otp_unpack(void *data)
 	return 0;
 }
 
-/*
- * Amp fault codes recorded in fault_last_code:
- * 0 none, 1 amp short, 2 over-temperature warning,
- * 3 over-temperature error, 4 VBST over-voltage,
- * 5 DCM VBST under-voltage, 6 LBST (boost short),
- * 7 VPBR flag, 8 DSP DC-current detect.
- */
-#define CS35L41_FAULT_NONE 0
-#define CS35L41_FAULT_AMP_SHORT 1
-#define CS35L41_FAULT_TEMP_WARN 2
-#define CS35L41_FAULT_TEMP_ERR 3
-#define CS35L41_FAULT_BST_OVP 4
-#define CS35L41_FAULT_BST_UVP 5
-#define CS35L41_FAULT_BST_SHORT 6
-#define CS35L41_FAULT_VPBR 7
-#define CS35L41_FAULT_DC 8
-
 static irqreturn_t cs35l41_irq(int irq, void *data)
 {
 	struct cs35l41_private *cs35l41 = data;
@@ -1923,40 +1899,6 @@ static irqreturn_t cs35l41_irq(int irq, void *data)
 	if (!(status[0] & ~masks[0]) && !(status[1] & ~masks[1]) &&
 	    !(status[2] & ~masks[2]) && !(status[3] & ~masks[3]))
 		return IRQ_NONE;
-
-	/*
-	 * Record the fault for the read-only Amp Fault controls
-	 * (count once per interrupt with any fault bit present;
-	 * last-code follows the handler order below, VPBR/DC last).
-	 */
-	{
-		unsigned int fault_mask = status[0] &
-		 (CS35L41_AMP_SHORT_ERR | CS35L41_TEMP_WARN | CS35L41_TEMP_ERR |
-		  CS35L41_BST_OVP_ERR | CS35L41_BST_DCM_UVP_ERR |
-		  CS35L41_BST_SHORT_ERR | CS35L41_VPBR_FLAG_MASK);
-		bool dc = status[1] & (1 << CS35L41_DSP_VIRT2_MBOX_SHIFT);
-
-		if (fault_mask || dc) {
-			cs35l41->fault_count++;
-			cs35l41->fault_last_mask = fault_mask;
-			if (status[0] & CS35L41_AMP_SHORT_ERR)
-				cs35l41->fault_last_code = CS35L41_FAULT_AMP_SHORT;
-			else if (status[0] & CS35L41_TEMP_WARN)
-				cs35l41->fault_last_code = CS35L41_FAULT_TEMP_WARN;
-			else if (status[0] & CS35L41_TEMP_ERR)
-				cs35l41->fault_last_code = CS35L41_FAULT_TEMP_ERR;
-			else if (status[0] & CS35L41_BST_OVP_ERR)
-				cs35l41->fault_last_code = CS35L41_FAULT_BST_OVP;
-			else if (status[0] & CS35L41_BST_DCM_UVP_ERR)
-				cs35l41->fault_last_code = CS35L41_FAULT_BST_UVP;
-			else if (status[0] & CS35L41_BST_SHORT_ERR)
-				cs35l41->fault_last_code = CS35L41_FAULT_BST_SHORT;
-			else if (fault_mask & CS35L41_VPBR_FLAG_MASK)
-				cs35l41->fault_last_code = CS35L41_FAULT_VPBR;
-			else
-				cs35l41->fault_last_code = CS35L41_FAULT_DC;
-		}
-	}
 
 	/*
 	 * The following interrupts require a
@@ -3844,7 +3786,6 @@ int cs35l41_probe(struct cs35l41_private *cs35l41,
 	      cs35l41_hibernate_work);
 	cs35l41->hibernate_state = CS35L41_HIBERNATE_INCOMPATIBLE;
 	cs35l41->hibernate_force_wake = false;
-	cs35l41->cspl_sts_last = -1;
 	/* -1 sentinels for the restore() guards (stock inits these
 	 * to -1 for B2; unify for all revisions so restore() never
 	 * programs an unset cached field).
