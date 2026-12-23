@@ -6,9 +6,10 @@
 #ifndef __QPNP_SMB5_H
 #define __QPNP_SMB5_H
 
+#include <linux/kconfig.h>
 #include <linux/types.h>
 
-#ifdef CONFIG_QPNP_SMB5
+#if IS_ENABLED(CONFIG_QPNP_SMB5)
 /*
  * Returns true once the QPNP SMB5 charger driver has probed
  * successfully. Consumers that must not touch the secondary
@@ -18,9 +19,9 @@
 bool qpnp_smb5_is_probe_done(void);
 #else
 /*
- * No SMB5 driver built in: there is no SMB5 probe to wait for,
- * so the gate is a no-op and consumers keep their previous
- * behaviour.
+ * CONFIG_QPNP_SMB5 is not enabled: there is no SMB5 probe to
+ * wait for, so the gate is a no-op and consumers keep their
+ * previous behaviour.
  */
 static inline bool qpnp_smb5_is_probe_done(void)
 {
