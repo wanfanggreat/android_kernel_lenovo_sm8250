@@ -8320,6 +8320,21 @@ int smblib_init(struct smb_charger *chg)
 			}
 		}
 
+		/*
+		 * Select CP at probe time when it is the only secondary
+		 * charger: SMB1390 is reached over I2C only after SMB_EN
+		 * is driven, and no runtime event may occur before its
+		 * probe. The pump itself stays disabled via CP_DISABLE.
+		 */
+		if (chg->sec_cp_present && !chg->sec_pl_present) {
+			rc = smblib_select_sec_charger(chg,
+				POWER_SUPPLY_CHARGER_SEC_CP,
+				POWER_SUPPLY_CP_NONE, false);
+			if (rc < 0)
+				smblib_err(chg, "Couldn't config cp charger rc=%d\n",
+					rc);
+		}
+
 		rc = smblib_register_notifier(chg);
 		if (rc < 0) {
 			smblib_err(chg,
