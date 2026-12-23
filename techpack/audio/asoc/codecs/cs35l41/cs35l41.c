@@ -672,63 +672,6 @@ static int cs35l41_halo_booted_put(struct snd_kcontrol *kcontrol,
 }
 
 /*
- * Read-only DSP/amp status controls.  These exist so a DSP
- * bring-up test can read state with tinymix without writing any
- * mixer control first (writing e.g. DSP Booted or a coeff
- * control can itself disturb the state under test).  All puts
- * return -EPERM via cs35l41_status_put().  Gets are lock-free
- * reads of already-published state, like cs35l41_halo_booted_get();
- * the CSPL status get is the only one that touches the bus, and
- * only while the DSP is running and not hibernating (otherwise
- * it returns the last cached status, 255 = unknown).
- */
-static int cs35l41_status_put(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	return -EPERM;
-}
-
-static int cs35l41_cspl_status_get(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	unsigned int sts;
-	int ret = 0;
-
-	if (cs35l41->dsp.running &&
-	    cs35l41->hibernate_state != CS35L41_HIBERNATE_STANDBY) {
-		ret = regmap_read(cs35l41->regmap, CS35L41_CSPL_MBOX_STS, &sts);
-		if (!ret && sts <= CSPL_MBOX_STS_HIBERNATE)
-			cs35l41->cspl_sts_last = sts;
-	}
-
-	/* 0=RUNNING, 1=PAUSED, 2=RDY_FOR_REINIT, 3=HIBERNATE, 255=unknown */
-	if (cs35l41->cspl_sts_last >= 0 &&
-	    cs35l41->cspl_sts_last <= CSPL_MBOX_STS_HIBERNATE)
-		ucontrol->value.integer.value[0] = cs35l41->cspl_sts_last;
-	else
-		ucontrol->value.integer.value[0] = 255;
-
-	return 0;
-}
-
-static int cs35l41_amp_fault_count_get(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->fault_count;
-
-	return 0;
-}
-
-/*
  * Registry of probed CS35L41 instances, used to handle a reset
  * GPIO shared by several amps.  On this platform all four amps
  * share one reset line (DT reset-gpios, GPIO131), so pulsing it
@@ -1793,10 +1736,6 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 	SOC_ENUM("PCM Soft Ramp", pcm_sft_ramp),
 	SOC_SINGLE_EXT("DSP Booted", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_halo_booted_get, cs35l41_halo_booted_put),
-	SOC_SINGLE_EXT("CSPL Mailbox Status", SND_SOC_NOPM, 0, 255, 0,
-	     cs35l41_cspl_status_get, cs35l41_status_put),
-	SOC_SINGLE_EXT("Amp Fault Count", SND_SOC_NOPM, 0, INT_MAX, 0,
-	     cs35l41_amp_fault_count_get, cs35l41_status_put),
 	SOC_SINGLE_EXT("AMP Reset", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_amp_reset_get, cs35l41_amp_reset_put),
 	SOC_SINGLE_EXT("Hibernate Force Wake", SND_SOC_NOPM, 0, 1, 0,
