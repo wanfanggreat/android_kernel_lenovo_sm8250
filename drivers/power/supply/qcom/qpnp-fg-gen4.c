@@ -60,6 +60,15 @@ module_param_named(nom_cap_override_mah, fg_nom_cap_override_mah, int, 0644);
 
 #define SDAM_COOKIE_OFFSET_4BYTE	0x95
 #define SDAM_COOKIE_4BYTE		0x12345678
+/*
+ * Stock (ZUI15) kernels use a 1-byte cookie at 0x80 instead of the
+ * 4-byte cookie above.  Recognise and maintain both cookies so that
+ * switching between LOS and stock does not look like "cookie unset"
+ * to either side (which would clear the SDAM learning slot and lose
+ * the learned capacity).
+ */
+#define SDAM_COOKIE_OFFSET_1BYTE	0x80
+#define SDAM_COOKIE_1BYTE		0xa5
 
 #define FG_SRAM_LEN			972
 #define PROFILE_LEN			416
@@ -1334,6 +1343,7 @@ static int fg_gen4_store_learned_capacity(void *data, int64_t learned_cap_uah)
 	int16_t cc_mah;
 	int rc;
 	u32 cookie_4byte = SDAM_COOKIE_4BYTE;
+	u8 cookie_1byte = SDAM_COOKIE_1BYTE;
 
 	if (!chip)
 		return -ENODEV;
@@ -1362,6 +1372,14 @@ static int fg_gen4_store_learned_capacity(void *data, int64_t learned_cap_uah)
 
 		rc = nvmem_device_write(chip->fg_nvmem,
 			SDAM_COOKIE_OFFSET_4BYTE, 1, &cookie_4byte);
+		if (rc < 0) {
+			pr_err("Error in writing cookie to SDAM, rc=%d\n", rc);
+			return rc;
+		}
+
+		/* Maintain the stock 1-byte cookie for LOS<->stock switching. */
+		rc = nvmem_device_write(chip->fg_nvmem,
+			SDAM_COOKIE_OFFSET_1BYTE, 1, &cookie_1byte);
 		if (rc < 0) {
 			pr_err("Error in writing cookie to SDAM, rc=%d\n", rc);
 			return rc;
@@ -2416,16 +2434,27 @@ static bool is_sdam_cookie_set(struct fg_gen4_chip *chip)
 	struct fg_dev *fg = &chip->fg;
 	int rc;
 	u32 cookie_4byte;
+	u8 cookie_1byte;
 
 	rc = nvmem_device_read(chip->fg_nvmem, SDAM_COOKIE_OFFSET_4BYTE, 4,
 			&cookie_4byte);
 	if (rc < 0) {
 		pr_err("Error in reading SDAM_COOKIE rc=%d\n", rc);
+	} else if (cookie_4byte == SDAM_COOKIE_4BYTE) {
+		fg_dbg(fg, FG_STATUS, "cookie_4byte: %08x\n", cookie_4byte);
+		return true;
+	}
+
+	/* Stock kernels maintain only the 1-byte cookie at 0x80. */
+	rc = nvmem_device_read(chip->fg_nvmem, SDAM_COOKIE_OFFSET_1BYTE, 1,
+			&cookie_1byte);
+	if (rc < 0) {
+		pr_err("Error in reading SDAM_COOKIE_1BYTE rc=%d\n", rc);
 		return false;
 	}
 
-	fg_dbg(fg, FG_STATUS, "cookie_4byte: %08x\n", cookie_4byte);
-	return (cookie_4byte == SDAM_COOKIE_4BYTE);
+	fg_dbg(fg, FG_STATUS, "cookie_1byte: %02x\n", cookie_1byte);
+	return (cookie_1byte == SDAM_COOKIE_1BYTE);
 }
 
 static void fg_gen4_clear_sdam(struct fg_gen4_chip *chip)
@@ -2452,6 +2481,7 @@ static void fg_gen4_post_profile_load(struct fg_gen4_chip *chip)
 	int rc = 0, act_cap_mah;
 	u8 buf[16] = {0};
 	u32 cookie_4byte = 0;
+	u8 cookie_1byte;
 
 	if (chip->dt.multi_profile_load &&
 		chip->batt_age_level != chip->last_batt_age_level) {
@@ -2512,6 +2542,13 @@ static void fg_gen4_post_profile_load(struct fg_gen4_chip *chip)
 			SDAM_COOKIE_OFFSET_4BYTE, 4, (u8 *)&cookie_4byte);
 		if (rc < 0)
 			pr_err("Failed to set SDAM cookie, rc=%d\n", rc);
+
+		/* Set the stock 1-byte cookie as well (see is_sdam_cookie_set) */
+		cookie_1byte = SDAM_COOKIE_1BYTE;
+		rc = nvmem_device_write(chip->fg_nvmem,
+			SDAM_COOKIE_OFFSET_1BYTE, 1, &cookie_1byte);
+		if (rc < 0)
+			pr_err("Failed to set SDAM cookie, rc=%d\n", rc);
 	}
 
 	/* Restore the cycle counters so that it would be valid at this point */
@@ -2530,6 +2567,7 @@ static void profile_load_work(struct work_struct *work)
 				struct fg_gen4_chip, fg);
 	int64_t nom_cap_uah, learned_cap_uah = 0;
 	u8 val, buf[2];
+	int act_cap_mah;
 	int rc;
 
 	vote(fg->awake_votable, PROFILE_LOAD, true, 0);
@@ -2613,8 +2651,35 @@ static void profile_load_work(struct work_struct *work)
 		goto done;
 
 	if (!chip->dt.multi_profile_load) {
+		/*
+		 * Capture any previously learned capacity before the profile
+		 * (re)load below can destroy it.  SDAM_CAP_LEARN holds the
+		 * last stored value, while FG_SRAM_ACT_BATT_CAP (outside the
+		 * profile region) holds the firmware-aged value that
+		 * fg_gen4_post_profile_load() copies back into SDAM when the
+		 * cookie is unset.  If either source has a value, keep both
+		 * stores untouched here: learned_cap_uah stays non-zero so
+		 * the NOM_CAP staging write after the load is skipped, and
+		 * cap_learning_post_profile_init() validates the recovered
+		 * value against nominal (0 / out-of-band reset) instead.
+		 * Only a true first load (both stores empty) keeps the
+		 * original clear + NOM staging behaviour.
+		 */
+		rc = fg_gen4_get_learned_capacity(chip, &learned_cap_uah);
+		if (rc < 0) {
+			pr_err("Error in getting learned capacity rc=%d\n", rc);
+			learned_cap_uah = 0;
+		}
+		if (!learned_cap_uah) {
+			rc = fg_get_sram_prop(fg, FG_SRAM_ACT_BATT_CAP,
+					&act_cap_mah);
+			if (!rc && act_cap_mah > 0)
+				learned_cap_uah = (int64_t)act_cap_mah * 1000;
+		}
+
 		clear_cycle_count(chip->counter);
-		if (chip->fg_nvmem && !is_sdam_cookie_set(chip))
+		if (!learned_cap_uah && chip->fg_nvmem &&
+		    !is_sdam_cookie_set(chip))
 			fg_gen4_clear_sdam(chip);
 	}
 
