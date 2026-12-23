@@ -432,6 +432,8 @@ struct usbpd {
 	bool			pd_phy_opened;
 	bool			send_request;
 	struct completion	is_ready;
+	int			tx_msg_result;
+	bool			tx_msg_waiting;
 	struct completion	tx_chunk_request;
 	u8			next_tx_chunk;
 
@@ -3169,6 +3171,17 @@ static void handle_state_snk_ready(struct usbpd *pd, struct rx_msg *rx_msg)
 	} else if (rx_msg && PD_MSG_HDR_IS_EXTENDED(rx_msg->hdr) &&
 		handle_ext_snk_ready(pd, rx_msg)) {
 		/* continue to handle tx */
+	} else if (IS_CTRL(rx_msg, MSG_NOT_SUPPORTED)) {
+		/*
+		 * Peer does not support the message we sent (e.g. a
+		 * Get_Status/Get_PPS_Status trigger). Wake the waiter
+		 * with -EOPNOTSUPP instead of letting it sleep until
+		 * the 1000 ms timeout. Continue to handle tx below.
+		 */
+		if (pd->tx_msg_waiting) {
+			pd->tx_msg_result = -EOPNOTSUPP;
+			complete(&pd->is_ready);
+		}
 	} else if (rx_msg && !IS_CTRL(rx_msg, MSG_NOT_SUPPORTED)) {
 		usbpd_dbg(&pd->dev, "Unsupported message\n");
 		ret = pd_send_msg(pd, pd->spec_rev == USBPD_REV_30 ?
@@ -4439,6 +4452,8 @@ static int trigger_tx_msg(struct usbpd *pd, bool *msg_tx_flag)
 	}
 
 	reinit_completion(&pd->is_ready);
+	pd->tx_msg_result = 0;
+	pd->tx_msg_waiting = true;
 	*msg_tx_flag = true;
 	kick_sm(pd, 0);
 
@@ -4447,9 +4462,12 @@ static int trigger_tx_msg(struct usbpd *pd, bool *msg_tx_flag)
 			msecs_to_jiffies(1000))) {
 		usbpd_err(&pd->dev, "request timed out\n");
 		ret = -ETIMEDOUT;
+	} else if (pd->tx_msg_result) {
+		ret = pd->tx_msg_result;
 	}
 
 out:
+	pd->tx_msg_waiting = false;
 	*msg_tx_flag = false;
 	return ret;
 
