@@ -688,49 +688,6 @@ static int cs35l41_status_put(struct snd_kcontrol *kcontrol,
 	return -EPERM;
 }
 
-static int cs35l41_dsp_booted_status_get(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.booted;
-
-	return 0;
-}
-
-static int cs35l41_dsp_running_status_get(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.running;
-
-	return 0;
-}
-
-static int cs35l41_dsp_fw_index_get(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	/* Index into the existing DSP1 Firmware enum (0 = protection,
-	 * 1 = calibration on this DT); the enum control itself and
-	 * debugfs wmfw_file_name give the firmware names.
-	 */
-	ucontrol->value.integer.value[0] = cs35l41->dsp.fw;
-
-	return 0;
-}
-
 static int cs35l41_cspl_status_get(struct snd_kcontrol *kcontrol,
 	     struct snd_ctl_elem_value *ucontrol)
 {
@@ -758,46 +715,6 @@ static int cs35l41_cspl_status_get(struct snd_kcontrol *kcontrol,
 	return 0;
 }
 
-static int cs35l41_cal_staging_get(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-	struct wm_adsp *dsp = &cs35l41->dsp;
-	int mask = 0;
-
-	/* Staging bitmask: bit0 CAL_R, bit1 CAL_STATUS,
-	 * bit2 CAL_CHECKSUM, bit3 CAL_AMBIENT pending a push.
-	 */
-	if (dsp->cal_z_valid)
-		mask |= 0x01;
-	if (dsp->cal_status_valid)
-		mask |= 0x02;
-	if (dsp->cal_chksum_valid)
-		mask |= 0x04;
-	if (dsp->ambient_valid)
-		mask |= 0x08;
-
-	ucontrol->value.integer.value[0] = mask;
-
-	return 0;
-}
-
-static int cs35l41_cal_pushed_get(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->dsp.cal_pushed;
-
-	return 0;
-}
-
 static int cs35l41_amp_fault_count_get(struct snd_kcontrol *kcontrol,
 	     struct snd_ctl_elem_value *ucontrol)
 {
@@ -807,33 +724,6 @@ static int cs35l41_amp_fault_count_get(struct snd_kcontrol *kcontrol,
 		snd_soc_component_get_drvdata(component);
 
 	ucontrol->value.integer.value[0] = cs35l41->fault_count;
-
-	return 0;
-}
-
-static int cs35l41_amp_last_fault_get(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	/* See the CS35L41_FAULT_* codes above cs35l41_irq(). */
-	ucontrol->value.integer.value[0] = cs35l41->fault_last_code;
-
-	return 0;
-}
-
-static int cs35l41_hibernate_state_get(struct snd_kcontrol *kcontrol,
-	     struct snd_ctl_elem_value *ucontrol)
-{
-	struct snd_soc_component *component =
-		snd_soc_kcontrol_component(kcontrol);
-	struct cs35l41_private *cs35l41 =
-		snd_soc_component_get_drvdata(component);
-
-	ucontrol->value.integer.value[0] = cs35l41->hibernate_state;
 
 	return 0;
 }
@@ -1903,24 +1793,10 @@ static const struct snd_kcontrol_new cs35l41_aud_controls[] = {
 	SOC_ENUM("PCM Soft Ramp", pcm_sft_ramp),
 	SOC_SINGLE_EXT("DSP Booted", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_halo_booted_get, cs35l41_halo_booted_put),
-	SOC_SINGLE_EXT("DSP State Booted", SND_SOC_NOPM, 0, 1, 0,
-	     cs35l41_dsp_booted_status_get, cs35l41_status_put),
-	SOC_SINGLE_EXT("DSP State Running", SND_SOC_NOPM, 0, 1, 0,
-	     cs35l41_dsp_running_status_get, cs35l41_status_put),
-	SOC_SINGLE_EXT("DSP Firmware Index", SND_SOC_NOPM, 0, 255, 0,
-	     cs35l41_dsp_fw_index_get, cs35l41_status_put),
 	SOC_SINGLE_EXT("CSPL Mailbox Status", SND_SOC_NOPM, 0, 255, 0,
 	     cs35l41_cspl_status_get, cs35l41_status_put),
-	SOC_SINGLE_EXT("Calibration Staging Valid", SND_SOC_NOPM, 0, 255, 0,
-	     cs35l41_cal_staging_get, cs35l41_status_put),
-	SOC_SINGLE_EXT("Calibration Pushed", SND_SOC_NOPM, 0, 1, 0,
-	     cs35l41_cal_pushed_get, cs35l41_status_put),
 	SOC_SINGLE_EXT("Amp Fault Count", SND_SOC_NOPM, 0, INT_MAX, 0,
 	     cs35l41_amp_fault_count_get, cs35l41_status_put),
-	SOC_SINGLE_EXT("Amp Last Fault", SND_SOC_NOPM, 0, 255, 0,
-	     cs35l41_amp_last_fault_get, cs35l41_status_put),
-	SOC_SINGLE_EXT("DSP Hibernate State", SND_SOC_NOPM, 0, 3, 0,
-	     cs35l41_hibernate_state_get, cs35l41_status_put),
 	SOC_SINGLE_EXT("AMP Reset", SND_SOC_NOPM, 0, 1, 0,
 		       cs35l41_amp_reset_get, cs35l41_amp_reset_put),
 	SOC_SINGLE_EXT("Hibernate Force Wake", SND_SOC_NOPM, 0, 1, 0,
@@ -2071,7 +1947,7 @@ static int cs35l41_otp_unpack(void *data)
 }
 
 /*
- * Amp fault codes returned by the Amp Last Fault control:
+ * Amp fault codes recorded in fault_last_code:
  * 0 none, 1 amp short, 2 over-temperature warning,
  * 3 over-temperature error, 4 VBST over-voltage,
  * 5 DCM VBST under-voltage, 6 LBST (boost short),
