@@ -16,6 +16,7 @@
 #include <linux/of_irq.h>
 #include <linux/log2.h>
 #include <linux/qpnp/qpnp-revid.h>
+#include <linux/qpnp/qpnp-smb5.h>
 #include <linux/regulator/driver.h>
 #include <linux/regulator/of_regulator.h>
 #include <linux/regulator/machine.h>
@@ -3579,6 +3580,14 @@ static int smb5_init_typec_class(struct smb5 *chip)
 	return rc;
 }
 
+static bool smb5_probe_done;
+
+bool qpnp_smb5_is_probe_done(void)
+{
+	return smb5_probe_done;
+}
+EXPORT_SYMBOL_GPL(qpnp_smb5_is_probe_done);
+
 static int smb5_probe(struct platform_device *pdev)
 {
 	struct smb5 *chip;
@@ -3776,6 +3785,7 @@ static int smb5_probe(struct platform_device *pdev)
 
 	device_init_wakeup(chg->dev, true);
 
+	smb5_probe_done = true;
 	pr_info("QPNP SMB5 probed successfully\n");
 
 	return rc;
@@ -3793,6 +3803,8 @@ static int smb5_remove(struct platform_device *pdev)
 {
 	struct smb5 *chip = platform_get_drvdata(pdev);
 	struct smb_charger *chg = &chip->chg;
+
+	smb5_probe_done = false;
 
 	/* force enable APSD */
 	smblib_masked_write(chg, USBIN_OPTIONS_1_CFG_REG,

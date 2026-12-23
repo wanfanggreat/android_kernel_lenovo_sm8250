@@ -10,6 +10,7 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/qpnp/qpnp-revid.h>
+#include <linux/qpnp/qpnp-smb5.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
@@ -1871,6 +1872,11 @@ static int smb1390_master_probe(struct smb1390 *chip)
 	struct device_node *revid_dev_node;
 	struct pmic_revid_data *pmic_rev_id;
 
+	if (!qpnp_smb5_is_probe_done()) {
+		pr_info("smb1390 waitting for smb5 probe done\n");
+		return -EPROBE_DEFER;
+	}
+
 	revid_dev_node = of_parse_phandle(chip->dev->of_node,
 					  "qcom,pmic-revid", 0);
 	if (!revid_dev_node) {
@@ -1886,6 +1892,7 @@ static int smb1390_master_probe(struct smb1390 *chip)
 		 * here only indicates that the rev-id module has not
 		 * probed yet.
 		 */
+		pr_info("smb1390 master probe return -EPROBE_DEFER\n");
 		return -EPROBE_DEFER;
 	}
 
@@ -1909,6 +1916,10 @@ static int smb1390_master_probe(struct smb1390 *chip)
 	rc = smb1390_init_hw(chip);
 	if (rc < 0) {
 		pr_err("Couldn't init hardware rc=%d\n", rc);
+		if (rc == -ENOTCONN) {
+			pr_info("smb1390 master probe ENOTCONN not ready return DEFFER\n");
+			rc = -EPROBE_DEFER;
+		}
 		goto out_work;
 	}
 

@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/qpnp/qpnp-smb5.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 
@@ -591,6 +592,16 @@ static int i2c_pmic_probe(struct i2c_client *client,
 {
 	struct i2c_pmic *chip;
 	int rc = 0;
+
+	/*
+	 * The charge pump behind this I2C device is only reachable
+	 * once SMB5 has probed (its SMB_EN path enables the secondary
+	 * charger). Defer instead of timing out on the first transfer.
+	 */
+	if (!qpnp_smb5_is_probe_done()) {
+		pr_info("pmi2c waitting for smb5 probe done\n");
+		return -EPROBE_DEFER;
+	}
 
 	chip = devm_kzalloc(&client->dev, sizeof(*chip), GFP_KERNEL);
 	if (!chip)
