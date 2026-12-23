@@ -35,6 +35,7 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/hid.h>
+#include <linux/kobject.h>
 #include <linux/mutex.h>
 #include <linux/acpi.h>
 #include <linux/of.h>
@@ -73,6 +74,29 @@ do {									  \
 	if (debug)							  \
 		dev_printk(KERN_DEBUG, &(ihid)->client->dev, fmt, ##arg); \
 } while (0)
+
+/*
+ * Lenovo keyboard-dock (kbconnect) state, ported from the stock ZUI15
+ * i2c-hid driver (i2c_hid_irq type-6 report handling). Stock keeps these
+ * as file-scope globals updated from the MCU "getinput" report
+ * (payload byte 0 == 6, status byte = payload byte 1):
+ *
+ *   kb_connect     status bit0: keyboard dock connected
+ *   cradleconnect  status bit3: cradle (folio) present
+ *   kb_status      status bits4-5
+ *   tpd_status     status bit6: touchpad status
+ *   hall_status    status bit7: hall sensor
+ *   cradle_status  edge state for cradle_mode uevents (0=init, 1=in, 2=out)
+ */
+static int kb_connect;
+static int cradleconnect;
+static int cradle_status;
+static int tpd_status;
+static int kb_status;
+static int hall_status;
+
+/* Lenovo Keyboard Pack for Tab P11 Pro (stock "hid-over-i2c 17EF:610B") */
+#define LENOVO_KB_PRODUCT_ID	0x610b
 
 struct i2c_hid_desc {
 	__le16 wHIDDescLength;
@@ -162,6 +186,16 @@ struct i2c_hid {
 	struct i2c_hid_platform_data pdata;
 
 	bool			irq_wake_enabled;
+
+	/*
+	 * Mirrors stock hid+0x1e88 ("power_flag"): set while this hid's
+	 * input devices are registered, cleared after disconnect. Stock
+	 * hidinput_connect()/hidinput_disconnect() maintain it in
+	 * hid-input.c; here it is maintained around hid_add_device()
+	 * and the kbconnect hidinput_connect()/hidinput_disconnect()
+	 * calls in the IRQ handler.
+	 */
+	bool			power_flag;
 	struct mutex		reset_lock;
 
 	unsigned long		sleep_delay;
@@ -491,6 +525,122 @@ out_unlock:
 	return ret;
 }
 
+/*
+ * Lenovo kbconnect handling of the MCU type-6 "getinput" report.
+ *
+ * Stock i2c_hid_irq dispatches on payload[0] == 6 before forwarding the
+ * report to hid_input_report(); type-6 reports are consumed here and
+ * never reach the input layer. Payload layout (inbuf carries a 2-byte
+ * size prefix before the payload):
+ *   payload[0] = 6 (report type)
+ *   payload[1] = status: bit0 kb_connect, bit3 cradleconnect,
+ *              bits4-5 kb_status, bit6 tpd_status, bit7 hall_status
+ *   payload[2] = host MCU version, payload[3] = keyboard version,
+ *   payload[4] = touchpad version, payload[5..6] = ADC value (le16)
+ *
+ * Runs in the threaded IRQ handler (request_threaded_irq with
+ * IRQF_ONESHOT), i.e. sleepable process context, exactly like stock,
+ * so hidinput_connect() and hidinput_disconnect() may be called
+ * directly from here.
+ */
+static void i2c_hid_handle_kbconnect(struct i2c_hid *ihid)
+{
+	struct hid_device *hid = ihid->hid;
+	u8 *buf = ihid->inbuf + 2;	/* payload, size prefix stripped */
+	u8 status = buf[1];
+	int hostmcuver = buf[2];
+	int kbver = buf[3];
+	int tpdver = buf[4];
+	int adc = buf[5] | (buf[6] << 8);
+	static char *cradle_mode_on[] = { "cradle_mode=on", NULL };
+	static char *cradle_mode_off[] = { "cradle_mode=off", NULL };
+
+	kb_connect = status & 0x01;
+	cradleconnect = (status >> 3) & 0x01;
+	kb_status = (status >> 4) & 0x03;
+	tpd_status = (status >> 6) & 0x01;
+	hall_status = (status >> 7) & 0x01;
+
+	pr_info("i2c_hid_getinput kb_connect 0x%x,cradleconnect 0x%x,"
+		"hostmcuver 0x%x,kbver 0x%x,tpdver0x%x,adc 0x%x,"
+		"tpd_status 0x%x,kb_status 0x%x, hall_status 0x%x,"
+		"buf3 0x%x, inputreg %d.\n",
+		kb_connect, cradleconnect, hostmcuver, kbver, tpdver, adc,
+		tpd_status, kb_status, hall_status, status,
+		ihid->power_flag);
+
+	/* IRQ is registered before hid_add_device() in probe; a type-6
+	 * report landing in that window has no hid to act on yet. */
+	if (!hid)
+		return;
+
+	/*
+	 * Only the keyboard hid instance (17EF:610B) is subject to the
+	 * cradle/state-machine handling below. Stock guards its probe
+	 * tail notice and wake-work queueing with the same vendor/
+	 * product check; the touchpad instance (5-0060) never receives
+	 * type-6 reports on its bus in practice and must never lose its
+	 * input devices.
+	 */
+	if (hid->vendor != USB_VENDOR_ID_LENOVO ||
+	    hid->product != LENOVO_KB_PRODUCT_ID)
+		return;
+
+	/* Cradle edge detection: one uevent per enter/exit transition. */
+	if (cradleconnect == 1) {
+		if (cradle_status != 1) {
+			kobject_uevent_env(&hid->dev.kobj, KOBJ_CHANGE,
+					   cradle_mode_on);
+			pr_info("cradle mode enter\n");
+			cradle_status = 1;
+		}
+	} else if (cradle_status != 2) {
+		kobject_uevent_env(&hid->dev.kobj, KOBJ_CHANGE,
+				   cradle_mode_off);
+		pr_info("cradle mode exit\n");
+		cradle_status = 2;
+	}
+
+	if (kb_connect) {
+		if (!ihid->power_flag) {
+			int ret;
+
+			pr_info("hid kbconnect connect .\n");
+			ret = hidinput_connect(hid, 0);
+			if (ret)
+				dev_warn(&ihid->client->dev,
+					 "kbconnect: hidinput_connect failed: %d\n",
+					 ret);
+			else
+				ihid->power_flag = true;
+		}
+
+		/*
+		 * Stock sends touchpad shortcut-key and hall uevents on
+		 * the keyboard hid device at the end of the connect path.
+		 * The numeric actions mirror stock exactly (1/0, 5/4).
+		 */
+		kobject_uevent(&hid->dev.kobj,
+			       tpd_status ? KOBJ_REMOVE : KOBJ_ADD);
+		if (tpd_status)
+			pr_info("touchpad enable shortcutkey .\n");
+		else
+			pr_info("touchpad disabe shortcutkey .\n");
+
+		kobject_uevent(&hid->dev.kobj,
+			       hall_status ? KOBJ_OFFLINE : KOBJ_ONLINE);
+		if (hall_status)
+			pr_info("touchpad hall enable .\n");
+		else
+			pr_info("touchpad hall disable .\n");
+	} else if (ihid->power_flag) {
+		/* Stock prints a constant 0 here (mov w1, wzr). */
+		pr_info("hid kbconnect disconnect .power_flag==%d\n", 0);
+		hidinput_disconnect(hid);
+		ihid->power_flag = false;
+	}
+}
+
 static void i2c_hid_get_input(struct i2c_hid *ihid)
 {
 	int ret;
@@ -538,6 +688,19 @@ static void i2c_hid_get_input(struct i2c_hid *ihid)
 	}
 
 	i2c_hid_dbg(ihid, "input: %*ph\n", ret_size, ihid->inbuf);
+
+	/*
+	 * Lenovo type-6 "getinput" reports are consumed by the kbconnect
+	 * handler and must not be forwarded as HID input reports. Stock
+	 * reads payload[0..6] without a length check; require a full
+	 * 9-byte report (2-byte size + 7-byte payload) before parsing.
+	 * Like stock, this runs before the I2C_HID_STARTED gate, so dock
+	 * state is tracked even before the hid device is opened.
+	 */
+	if (ret_size >= 9 && ihid->inbuf[2] == 6) {
+		i2c_hid_handle_kbconnect(ihid);
+		return;
+	}
 
 	if (test_bit(I2C_HID_STARTED, &ihid->flags))
 		hid_input_report(ihid->hid, HID_INPUT_REPORT, ihid->inbuf + 2,
@@ -1189,6 +1352,22 @@ static int i2c_hid_probe(struct i2c_client *client,
 		goto err_mem_free;
 	}
 
+	/*
+	 * hid_add_device() registered the input devices. Stock's patch
+	 * to hidinput_connect() sets its per-hid power_flag at that
+	 * point; mirror that state here. If the dock is absent
+	 * (kb_connect still 0, no type-6 report seen yet), stock only
+	 * logs here and still returns success -- the actual unregister
+	 * happens when the first type-6 report arrives in the IRQ
+	 * handler, and a later report with kb_connect=1 re-registers.
+	 */
+	ihid->power_flag = true;
+
+	if (!kb_connect && ihid->power_flag &&
+	    hid->vendor == USB_VENDOR_ID_LENOVO &&
+	    hid->product == LENOVO_KB_PRODUCT_ID)
+		pr_info("hid kbconnect disconnect due to not connect.\n");
+
 	if (!(ihid->quirks & I2C_HID_QUIRK_NO_RUNTIME_PM))
 		pm_runtime_put(&client->dev);
 
@@ -1223,6 +1402,15 @@ static int i2c_hid_remove(struct i2c_client *client)
 	pm_runtime_put_noidle(&client->dev);
 
 	hid = ihid->hid;
+
+	/*
+	 * Per-device kbconnect state dies with ihid (devm_kzalloc).
+	 * The file-scope globals intentionally persist across
+	 * remove/reprobe, as stock's BSS variables do; a reprobed
+	 * keyboard re-reads kb_connect in the probe tail notice.
+	 */
+	ihid->power_flag = false;
+
 	hid_destroy_device(hid);
 
 	free_irq(client->irq, ihid);
