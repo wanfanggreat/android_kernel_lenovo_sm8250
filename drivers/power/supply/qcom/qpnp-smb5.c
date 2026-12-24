@@ -712,6 +712,30 @@ static int smb5_parse_dt_currents(struct smb5 *chip, struct device_node *node)
 		}
 	}
 
+	/*
+	 * Lenovo dock GPIOs. Stock smb5_parse_dt parses qcom,boost_en,
+	 * qcom,typec_det-gpio and qcom,pogo_det-gpio with
+	 * of_get_named_gpio_flags() into globals and fails probe when
+	 * any is missing; this tree's boost_en handling above already
+	 * diverges (struct field, missing = skip), so keep the same
+	 * non-fatal behaviour here for DTs without the properties.
+	 * qcom,pogo_en-gpio is not parsed by stock at all; it is parsed
+	 * (and requested as output-low, like boost_en) only to drive
+	 * the dock enable from pogo_irq_handler().
+	 */
+	chg->pogo_det_gpio = of_get_named_gpio(node, "qcom,pogo_det-gpio", 0);
+	chg->typec_det_gpio = of_get_named_gpio(node, "qcom,typec_det-gpio", 0);
+	chg->pogo_en_gpio = of_get_named_gpio(node, "qcom,pogo_en-gpio", 0);
+	if (chg->pogo_en_gpio >= 0) {
+		rc = devm_gpio_request_one(chg->dev, chg->pogo_en_gpio,
+					   GPIOF_OUT_INIT_LOW, "pogo_en");
+		if (rc < 0) {
+			dev_warn(chg->dev,
+				 "pogo_en gpio request failed rc=%d\n", rc);
+			chg->pogo_en_gpio = -EINVAL;
+		}
+	}
+
 	rc = of_property_read_u32(node, "qcom,chg-term-src",
 			&chip->dt.term_current_src);
 	if (rc < 0)
@@ -3056,6 +3080,8 @@ static int smb5_determine_initial_status(struct smb5 *chip)
 	wdog_bark_irq_handler(0, &irq_data);
 	typec_or_rid_detection_change_irq_handler(0, &irq_data);
 	wdog_snarl_irq_handler(0, &irq_data);
+	/* stock runs the pogo handler synthetically last here, too */
+	pogo_irq_handler(0, chg);
 
 	return 0;
 }
@@ -3423,6 +3449,52 @@ static void smb5_free_interrupts(struct smb_charger *chg)
 	}
 }
 
+/*
+ * Stock smb5_probe registers threaded handlers for the pogo_det and
+ * typec_det GPIO interrupts right after the regmap interrupts
+ * (ZUI15 @0xb5ae68/@0xb5b2cc): gpio_to_irq() on the parsed GPIO
+ * numbers, NULL primary handler, pogo_irq_handler as thread_fn for
+ * both, IRQF_TRIGGER_RISING|IRQF_TRIGGER_FALLING|IRQF_ONESHOT
+ * (0x2003), names "pogo_irq"/"typec_irq", dev_id = charger. A
+ * request failure is fatal to probe on stock ("Failed to request
+ * irq_pogo %d" / "Failed to request irq_typec: %d", then cleanup and
+ * return rc); keep that here. devm_request_threaded_irq() replaces
+ * the stock request_threaded_irq() + saved-irq-number fields, so
+ * remove/unwind need no explicit free.
+ */
+static int smb5_request_gpio_interrupts(struct smb_charger *chg)
+{
+	int irq, rc;
+
+	if (chg->pogo_det_gpio >= 0) {
+		irq = gpio_to_irq(chg->pogo_det_gpio);
+		rc = devm_request_threaded_irq(chg->dev, irq, NULL,
+				pogo_irq_handler,
+				IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+				IRQF_ONESHOT,
+				"pogo_irq", chg);
+		if (rc < 0) {
+			pr_err("Failed to request irq_pogo %d\n", rc);
+			return rc;
+		}
+	}
+
+	if (chg->typec_det_gpio >= 0) {
+		irq = gpio_to_irq(chg->typec_det_gpio);
+		rc = devm_request_threaded_irq(chg->dev, irq, NULL,
+				pogo_irq_handler,
+				IRQF_TRIGGER_RISING | IRQF_TRIGGER_FALLING |
+				IRQF_ONESHOT,
+				"typec_irq", chg);
+		if (rc < 0) {
+			pr_err("Failed to request irq_typec: %d\n", rc);
+			return rc;
+		}
+	}
+
+	return 0;
+}
+
 static void smb5_disable_interrupts(struct smb_charger *chg)
 {
 	int i;
@@ -3760,6 +3832,12 @@ static int smb5_probe(struct platform_device *pdev)
 	rc = smb5_request_interrupts(chip);
 	if (rc < 0) {
 		pr_err("Couldn't request interrupts rc=%d\n", rc);
+		goto cleanup;
+	}
+
+	rc = smb5_request_gpio_interrupts(chg);
+	if (rc < 0) {
+		pr_err("Couldn't request gpio interrupts rc=%d\n", rc);
 		goto cleanup;
 	}
 

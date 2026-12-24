@@ -523,6 +523,9 @@ struct smb_charger {
 	int			default_icl_ua;
 	int			otg_cl_ua;
 	int			boost_en_gpio;
+	int			pogo_det_gpio;
+	int			pogo_en_gpio;
+	int			typec_det_gpio;
 	bool			uusb_apsd_rerun_done;
 	bool			typec_present;
 	int			fake_input_current_limited;
@@ -670,6 +673,8 @@ irqreturn_t typec_state_change_irq_handler(int irq, void *data);
 irqreturn_t typec_attach_detach_irq_handler(int irq, void *data);
 irqreturn_t dcin_uv_irq_handler(int irq, void *data);
 irqreturn_t dc_plugin_irq_handler(int irq, void *data);
+irqreturn_t pogo_irq_handler(int irq, void *data);
+bool is_pogo_on(struct smb_charger *chg);
 irqreturn_t high_duty_cycle_irq_handler(int irq, void *data);
 irqreturn_t switcher_power_ok_irq_handler(int irq, void *data);
 irqreturn_t wdog_snarl_irq_handler(int irq, void *data);

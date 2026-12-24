@@ -6853,6 +6853,77 @@ irqreturn_t dcin_uv_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+/*
+ * Stock Lenovo is_pogo_on() (ZUI15 @0xb5d4c8) reads three GPIO numbers
+ * kept in file-scope globals by stock smb5_parse_dt. This tree already
+ * keeps boost_en as a struct field, so the port keeps all three GPIOs
+ * in struct smb_charger and takes chg as a parameter; the read logic
+ * is identical to stock:
+ *   pogo_det raw != 0     -> 0 (dock not present)
+ *   typec_det raw != 0    -> 1
+ *   otherwise             -> boost_en raw != 0
+ * GPIO reads use gpio_get_value(), whose expansion
+ * (gpiod_get_raw_value(gpio_to_desc(n))) matches the two BLs at each
+ * stock read site. Missing GPIOs (-EINVAL after parse) read as 0
+ * instead of polling GPIO 0 as stock would with its zero-initialised
+ * globals; on the shipped DT all three properties are present.
+ */
+bool is_pogo_on(struct smb_charger *chg)
+{
+	if (chg->pogo_det_gpio < 0)
+		return false;
+
+	if (gpio_get_value(chg->pogo_det_gpio))
+		return false;
+
+	if (chg->typec_det_gpio >= 0 && gpio_get_value(chg->typec_det_gpio))
+		return true;
+
+	if (chg->boost_en_gpio >= 0 && gpio_get_value(chg->boost_en_gpio))
+		return true;
+
+	return false;
+}
+
+/*
+ * Stock pogo_irq_handler() (ZUI15 @0xb645c8) is the threaded handler
+ * for both the pogo_det and typec_det GPIO interrupts (both edges,
+ * IRQF_ONESHOT) and is also called synthetically at the end of stock
+ * smb5_determine_initial_status. Its dev_id is the smb_charger
+ * itself (unlike the smb_irq_data handlers), kept here. On
+ * is_pogo_on() it caps ICL at 2A via SW_ICL_MAX_VOTER and clears the
+ * PD/USB_PSY/DCP/SW_QC3/CTM/HVDCP2 ICL voters; stock discards the
+ * vote() return values.
+ *
+ * Port addition: stock never parses or drives pogo_en (no
+ * "qcom,pogo_en-gpio" string or gpio_set_value call in the stock
+ * smb5/smblib code), so keeping the dock enable in sync with the raw
+ * pogo_det level (0 = dock present, as in is_pogo_on() and the stock
+ * pogo psy POWER_SUPPLY_PROP_ONLINE) is new logic, placed before the
+ * is_pogo_on() gate so both edges update it.
+ */
+irqreturn_t pogo_irq_handler(int irq, void *data)
+{
+	struct smb_charger *chg = data;
+
+	if (chg->pogo_en_gpio >= 0 && chg->pogo_det_gpio >= 0)
+		gpio_set_value(chg->pogo_en_gpio,
+			       !gpio_get_value(chg->pogo_det_gpio));
+
+	if (!is_pogo_on(chg))
+		return IRQ_HANDLED;
+
+	vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, 2000000);
+	vote(chg->usb_icl_votable, PD_VOTER, false, 0);
+	vote(chg->usb_icl_votable, USB_PSY_VOTER, false, 0);
+	vote(chg->usb_icl_votable, DCP_VOTER, false, 0);
+	vote(chg->usb_icl_votable, SW_QC3_VOTER, false, 0);
+	vote(chg->usb_icl_votable, CTM_VOTER, false, 0);
+	vote(chg->usb_icl_votable, HVDCP2_ICL_VOTER, false, 0);
+
+	return IRQ_HANDLED;
+}
+
 irqreturn_t dc_plugin_irq_handler(int irq, void *data)
 {
 	struct smb_irq_data *irq_data = data;
