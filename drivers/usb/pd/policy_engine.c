@@ -4276,6 +4276,10 @@ static ssize_t select_pdo_store(struct device *dev,
 	int src_cap_id;
 	int pdo, uv = 0, ua = 0;
 	int ret;
+	union power_supply_propval val = {0};
+
+	power_supply_get_property(pd->usb_psy, POWER_SUPPLY_PROP_PD_ACTIVE,
+			&val);
 
 	mutex_lock(&pd->swap_lock);
 
@@ -4305,6 +4309,12 @@ static ssize_t select_pdo_store(struct device *dev,
 		ret = -EINVAL;
 		goto out;
 	}
+
+	usbpd_err(&pd->dev, "pdo select PDO:%d,uv:%d,ua:%d,pd=%d\n",
+			pdo, uv, ua, val.intval);
+
+	if (val.intval == POWER_SUPPLY_PD_ACTIVE && pdo >= 2)
+		pdo = 1;
 
 	ret = pd_select_pdo(pd, pdo, uv, ua);
 	if (ret)
