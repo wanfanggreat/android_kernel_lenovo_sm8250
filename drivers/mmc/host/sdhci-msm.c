@@ -3310,10 +3310,11 @@ static irqreturn_t sdhci_msm_pwr_irq(int irq, void *data)
 		io_level = REQ_IO_HIGH;
 	}
 	if (irq_status & CORE_PWRCTL_BUS_OFF) {
-		sdhci_msm_lenovo_bht_power_off_patch(host);
-		if (msm_host->pltfm_init_done)
+		if (msm_host->pltfm_init_done) {
+			sdhci_msm_lenovo_bht_power_off_patch(host);
 			ret = sdhci_msm_setup_vreg(msm_host->pdata,
 					false, false);
+		}
 		if (!ret) {
 			ret = sdhci_msm_setup_pins(msm_host->pdata, false);
 			ret |= sdhci_msm_set_vdd_io_vol(msm_host->pdata,
