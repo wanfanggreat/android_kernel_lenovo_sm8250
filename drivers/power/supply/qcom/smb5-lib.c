@@ -6894,21 +6894,10 @@ bool is_pogo_on(struct smb_charger *chg)
  * is_pogo_on() it caps ICL at 2A via SW_ICL_MAX_VOTER and clears the
  * PD/USB_PSY/DCP/SW_QC3/CTM/HVDCP2 ICL voters; stock discards the
  * vote() return values.
- *
- * Port addition: stock never parses or drives pogo_en (no
- * "qcom,pogo_en-gpio" string or gpio_set_value call in the stock
- * smb5/smblib code), so keeping the dock enable in sync with the raw
- * pogo_det level (0 = dock present, as in is_pogo_on() and the stock
- * pogo psy POWER_SUPPLY_PROP_ONLINE) is new logic, placed before the
- * is_pogo_on() gate so both edges update it.
  */
 irqreturn_t pogo_irq_handler(int irq, void *data)
 {
 	struct smb_charger *chg = data;
-
-	if (chg->pogo_en_gpio >= 0 && chg->pogo_det_gpio >= 0)
-		gpio_set_value(chg->pogo_en_gpio,
-			       !gpio_get_value(chg->pogo_det_gpio));
 
 	if (!is_pogo_on(chg))
 		return IRQ_HANDLED;

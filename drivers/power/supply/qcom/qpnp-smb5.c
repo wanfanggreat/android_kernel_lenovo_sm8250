@@ -719,22 +719,9 @@ static int smb5_parse_dt_currents(struct smb5 *chip, struct device_node *node)
 	 * any is missing; this tree's boost_en handling above already
 	 * diverges (struct field, missing = skip), so keep the same
 	 * non-fatal behaviour here for DTs without the properties.
-	 * qcom,pogo_en-gpio is not parsed by stock at all; it is parsed
-	 * (and requested as output-low, like boost_en) only to drive
-	 * the dock enable from pogo_irq_handler().
 	 */
 	chg->pogo_det_gpio = of_get_named_gpio(node, "qcom,pogo_det-gpio", 0);
 	chg->typec_det_gpio = of_get_named_gpio(node, "qcom,typec_det-gpio", 0);
-	chg->pogo_en_gpio = of_get_named_gpio(node, "qcom,pogo_en-gpio", 0);
-	if (chg->pogo_en_gpio >= 0) {
-		rc = devm_gpio_request_one(chg->dev, chg->pogo_en_gpio,
-					   GPIOF_OUT_INIT_LOW, "pogo_en");
-		if (rc < 0) {
-			dev_warn(chg->dev,
-				 "pogo_en gpio request failed rc=%d\n", rc);
-			chg->pogo_en_gpio = -EINVAL;
-		}
-	}
 
 	rc = of_property_read_u32(node, "qcom,chg-term-src",
 			&chip->dt.term_current_src);

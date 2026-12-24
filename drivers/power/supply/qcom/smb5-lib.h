@@ -524,7 +524,6 @@ struct smb_charger {
 	int			otg_cl_ua;
 	int			boost_en_gpio;
 	int			pogo_det_gpio;
-	int			pogo_en_gpio;
 	int			typec_det_gpio;
 	bool			uusb_apsd_rerun_done;
 	bool			typec_present;
