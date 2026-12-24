@@ -2270,6 +2270,13 @@ struct sdhci_msm_pltfm_data *sdhci_msm_populate_pdata(struct device *dev,
 	if (gpio_is_valid(pdata->status_gpio) && !(flags & OF_GPIO_ACTIVE_LOW))
 		pdata->caps2 |= MMC_CAP2_CD_ACTIVE_HIGH;
 
+	pdata->pwr_gpio = of_get_named_gpio_flags(np, "pwr-gpios", 0, &flags);
+	dev_err(dev, "CD GPIO is:%d  pwr gpio is:%d \n",
+		pdata->status_gpio, pdata->pwr_gpio);
+	if (gpio_is_valid(pdata->pwr_gpio))
+		dev_err(dev, " gpio: %d for Redriver power enable gpio \n",
+			pdata->pwr_gpio);
+
 	of_property_read_u32(np, "qcom,bus-width", &bus_width);
 	if (bus_width == 8)
 		pdata->mmc_bus_width = MMC_CAP_8_BIT_DATA;
@@ -3167,6 +3174,91 @@ static void sdhci_msm_vbias_bypass_wa(struct sdhci_host *host)
 				msm_host_offset->CORE_VENDOR_SPEC);
 }
 
+/*
+ * Lenovo stock customisation (sdhc_2 only): drive the redriver power
+ * enable GPIO around the PWRCTL bus on/off handling in pwr_irq.
+ * Stock also calls ggc_dll_voltage_init()/ggc_chip_init() (and
+ * ggc_tuning_result_reset() on power-off with no card); that BHT/GGC
+ * tuning driver does not exist in this tree, so only the redriver
+ * GPIO part is ported here. Failures are logged and ignored, matching
+ * stock, so that normal vreg/pins handling still runs.
+ */
+static void sdhci_msm_lenovo_bht_power_on_patch(struct sdhci_host *host)
+{
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_msm_host *msm_host = pltfm_host->priv;
+	struct sdhci_msm_pltfm_data *pdata = msm_host->pdata;
+	int present = 0;
+
+	if (strcmp(host->hw_name, "8804000.sdhci"))
+		return;
+
+	if (gpio_is_valid(pdata->status_gpio)) {
+		present = gpio_get_value(pdata->status_gpio);
+		pr_info("%s: detect_gpio pin %d status is %d\n",
+			mmc_hostname(host->mmc), pdata->status_gpio, present);
+	} else {
+		pr_err("%s: no det_gpio provided\n",
+			mmc_hostname(host->mmc));
+	}
+	pr_info("%s: apply bht power on patch\n",
+		mmc_hostname(host->mmc));
+	pr_info("%s: present status is %d\n",
+		mmc_hostname(host->mmc), present);
+
+	if (gpio_is_valid(pdata->pwr_gpio)) {
+		gpio_set_value(pdata->pwr_gpio, 1);
+		pr_info("%s: pwr_gpio pin %d status is %d\n",
+			mmc_hostname(host->mmc), pdata->pwr_gpio,
+			gpio_get_value(pdata->pwr_gpio));
+	} else {
+		pr_err("%s: no pwr_gpio provided\n",
+			mmc_hostname(host->mmc));
+	}
+}
+
+static void sdhci_msm_lenovo_bht_power_off_patch(struct sdhci_host *host)
+{
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_msm_host *msm_host = pltfm_host->priv;
+	struct sdhci_msm_pltfm_data *pdata = msm_host->pdata;
+	int present = 0;
+
+	if (strcmp(host->hw_name, "8804000.sdhci"))
+		return;
+
+	if (gpio_is_valid(pdata->status_gpio)) {
+		present = gpio_get_value(pdata->status_gpio);
+		pr_info("%s: det_gpio pin %d status is %d\n",
+			mmc_hostname(host->mmc), pdata->status_gpio, present);
+	} else {
+		pr_err("%s: no det_gpio provided\n",
+			mmc_hostname(host->mmc));
+	}
+	pr_info("%s: apply bht power off patch\n",
+		mmc_hostname(host->mmc));
+	pr_info("%s: present status is %d\n",
+		mmc_hostname(host->mmc), present);
+
+	if (!present) {
+		pr_info("%s: clear tuning result for power off and card removed\n",
+			mmc_hostname(host->mmc));
+		msm_host->tuning_done = false;
+		msm_host->calibration_done = false;
+		msm_host->saved_tuning_phase = INVALID_TUNING_PHASE;
+	}
+
+	if (gpio_is_valid(pdata->pwr_gpio)) {
+		gpio_set_value(pdata->pwr_gpio, 0);
+		pr_info("%s: pwr_gpio pin %d status is %d\n",
+			mmc_hostname(host->mmc), pdata->pwr_gpio,
+			gpio_get_value(pdata->pwr_gpio));
+	} else {
+		pr_err("%s: no pwr_gpio provided\n",
+			mmc_hostname(host->mmc));
+	}
+}
+
 static irqreturn_t sdhci_msm_pwr_irq(int irq, void *data)
 {
 	struct sdhci_host *host = (struct sdhci_host *)data;
@@ -3202,6 +3294,7 @@ static irqreturn_t sdhci_msm_pwr_irq(int irq, void *data)
 
 	/* Handle BUS ON/OFF*/
 	if (irq_status & CORE_PWRCTL_BUS_ON) {
+		sdhci_msm_lenovo_bht_power_on_patch(host);
 		ret = sdhci_msm_setup_vreg(msm_host->pdata, true, false);
 		if (!ret) {
 			ret = sdhci_msm_setup_pins(msm_host->pdata, true);
@@ -3217,6 +3310,7 @@ static irqreturn_t sdhci_msm_pwr_irq(int irq, void *data)
 		io_level = REQ_IO_HIGH;
 	}
 	if (irq_status & CORE_PWRCTL_BUS_OFF) {
+		sdhci_msm_lenovo_bht_power_off_patch(host);
 		if (msm_host->pltfm_init_done)
 			ret = sdhci_msm_setup_vreg(msm_host->pdata,
 					false, false);
