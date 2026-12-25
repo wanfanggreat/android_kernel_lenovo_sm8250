@@ -1724,6 +1724,67 @@ static int smb5_init_dc_psy(struct smb5 *chip)
 }
 
 /*************************
+ * POGO PSY REGISTRATION *
+ *************************/
+
+/*
+ * Stock pogo psy (ZUI15 pogo_psy_desc @0x199fd60): single ONLINE
+ * property (smb5_pogo_props = {4}); smb5_pogo_get_prop (@0xb5c060)
+ * returns -EINVAL for any other property and ONLINE =
+ * (pogo_det raw == 0). The desc type word (+8) reads 3 (MAINS),
+ * cross-checked against the batt/usb/main descs (1/9/19) in the
+ * same Image; POGO (24) is the real_charger_type value, not the
+ * psy type.
+ */
+static enum power_supply_property smb5_pogo_props[] = {
+	POWER_SUPPLY_PROP_ONLINE,
+};
+
+static int smb5_pogo_get_prop(struct power_supply *psy,
+		enum power_supply_property psp,
+		union power_supply_propval *val)
+{
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		val->intval = (chg->pogo_det_gpio >= 0 &&
+				!gpio_get_value(chg->pogo_det_gpio));
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static const struct power_supply_desc pogo_psy_desc = {
+	.name = "pogo",
+	.type = POWER_SUPPLY_TYPE_MAINS,
+	.properties = smb5_pogo_props,
+	.num_properties = ARRAY_SIZE(smb5_pogo_props),
+	.get_property = smb5_pogo_get_prop,
+};
+
+static int smb5_init_pogo_psy(struct smb5 *chip)
+{
+	struct power_supply_config pogo_cfg = {};
+	struct smb_charger *chg = &chip->chg;
+
+	pogo_cfg.drv_data = chg;
+	pogo_cfg.of_node = chg->dev->of_node;
+	chg->pogo_psy = devm_power_supply_register(chg->dev,
+						  &pogo_psy_desc,
+						  &pogo_cfg);
+	if (IS_ERR(chg->pogo_psy)) {
+		pr_err("Couldn't register pogo power supply\n");
+		return PTR_ERR(chg->pogo_psy);
+	}
+
+	return 0;
+}
+
+/*************************
  * BATT PSY REGISTRATION *
  *************************/
 static enum power_supply_property smb5_batt_props[] = {
@@ -3873,6 +3934,13 @@ static int smb5_probe(struct platform_device *pdev)
 	rc = smb5_init_usb_psy(chip);
 	if (rc < 0) {
 		pr_err("Couldn't initialize usb psy rc=%d\n", rc);
+		goto cleanup;
+	}
+
+	/* Stock registers pogo between usb and usb_main (ZUI15 @0xb5aab0). */
+	rc = smb5_init_pogo_psy(chip);
+	if (rc < 0) {
+		pr_err("Couldn't initialize pogo psy rc=%d\n", rc);
 		goto cleanup;
 	}
 

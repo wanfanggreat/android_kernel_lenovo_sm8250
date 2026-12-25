@@ -1151,7 +1151,12 @@ static const struct apsd_result *smblib_update_usb_type(struct smb_charger *chg)
 
 	/* if PD is active, APSD is disabled so won't have a valid result */
 	if (chg->pd_active) {
-		chg->real_charger_type = POWER_SUPPLY_TYPE_USB_PD;
+		/*
+		 * Stock (ZUI15, inlined at every update_usb_type call
+		 * site): pogo dock wins over USB_PD while PD-claimed.
+		 */
+		chg->real_charger_type = is_pogo_on(chg) ?
+			POWER_SUPPLY_TYPE_POGO : POWER_SUPPLY_TYPE_USB_PD;
 	} else if (chg->qc3p5_detected) {
 		chg->real_charger_type = POWER_SUPPLY_TYPE_USB_HVDCP_3P5;
 	} else {
@@ -2609,6 +2614,10 @@ int smblib_run_aicl(struct smb_charger *chg, int type)
 	/* USB is suspended so skip re-running AICL */
 	if (stat & USBIN_SUSPEND_STS_BIT)
 		return rc;
+
+	/* Stock (ZUI15 @0xb5efd0): never re-run AICL on the pogo input. */
+	if (is_pogo_on(chg))
+		return 0;
 
 	smblib_dbg(chg, PR_MISC, "re-running AICL\n");
 
@@ -5054,6 +5063,12 @@ int smblib_get_charge_current(struct smb_charger *chg,
 	bool non_compliant;
 	u8 stat;
 
+	/* Stock (ZUI15 @0xb64260): pogo input reports 2A, before PD. */
+	if (is_pogo_on(chg)) {
+		*total_current_ua = 2000000;
+		return 0;
+	}
+
 	if (chg->pd_active) {
 		*total_current_ua =
 			get_client_vote_locked(chg->usb_icl_votable, PD_VOTER);
@@ -5892,6 +5907,15 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 	int typec_mode;
 	int rp_ua;
 
+	/*
+	 * Stock (ZUI15 @0xb63ee0): pogo-typed input caps SW_ICL at 2A
+	 * ahead of the PD guard below.
+	 */
+	if (chg->real_charger_type == POWER_SUPPLY_TYPE_POGO) {
+		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, 2000000);
+		return;
+	}
+
 	/* while PD is active it should have complete ICL control */
 	if (chg->pd_active)
 		return;
@@ -5942,11 +5966,12 @@ static void update_sw_icl_max(struct smb_charger *chg, int pst)
 		break;
 	case POWER_SUPPLY_TYPE_USB_FLOAT:
 		/*
-		 * limit ICL to 100mA, the USB driver will enumerate to check
-		 * if this is a SDP and appropriately set the current
+		 * Stock (ZUI15 @0xb64050): FLOAT votes 500mA, or 2A
+		 * when the pogo dock is present; upstream's 100mA
+		 * enumeration cap does not apply on this path.
 		 */
 		vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true,
-					SDP_100_MA);
+					is_pogo_on(chg) ? 2000000 : 500000);
 		break;
 	case POWER_SUPPLY_TYPE_UNKNOWN:
 	default:
@@ -5993,7 +6018,7 @@ irqreturn_t usb_source_change_irq_handler(int irq, void *data)
 	u8 stat;
 
 	/* PD session is ongoing, ignore BC1.2 and QC detection */
-	if (chg->pd_active)
+	if (is_pogo_on(chg) || chg->pd_active)
 		return IRQ_HANDLED;
 
 	rc = smblib_read(chg, APSD_STATUS_REG, &stat);
@@ -6971,6 +6996,9 @@ irqreturn_t pogo_irq_handler(int irq, void *data)
 
 	if (!is_pogo_on(chg))
 		return IRQ_HANDLED;
+
+	/* Stock (@0xb645fc) tags the input POGO before voting. */
+	chg->real_charger_type = POWER_SUPPLY_TYPE_POGO;
 
 	vote(chg->usb_icl_votable, SW_ICL_MAX_VOTER, true, 2000000);
 	vote(chg->usb_icl_votable, PD_VOTER, false, 0);
