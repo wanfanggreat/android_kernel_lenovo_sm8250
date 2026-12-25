@@ -768,6 +768,7 @@ static int smb5_parse_dt_voltages(struct smb5 *chip, struct device_node *node)
 		pr_err("qcom,auto-recharge-vbat-mv is incorrect\n");
 		return -EINVAL;
 	}
+	chip->chg.auto_recharge_vbat_mv = chip->dt.auto_recharge_vbat_mv;
 
 	return 0;
 }
@@ -1758,11 +1759,16 @@ static enum power_supply_property smb5_batt_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_RECHARGE_SOC,
+	POWER_SUPPLY_PROP_RECHARGE_MV,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_FORCE_RECHARGE,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_TIME_TO_FULL_NOW,
 	POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE,
+	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
+	POWER_SUPPLY_PROP_CHARGING_ENABLED,
+	POWER_SUPPLY_PROP_HAVE_EXFG,
+	POWER_SUPPLY_PROP_DEBUG_TEMP,
 };
 
 #define DEBUG_ACCESSORY_TEMP_DECIDEGC	250
@@ -1902,6 +1908,9 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_RECHARGE_SOC:
 		val->intval = chg->auto_recharge_soc;
 		break;
+	case POWER_SUPPLY_PROP_RECHARGE_MV:
+		val->intval = chg->auto_recharge_vbat_mv;
+		break;
 	case POWER_SUPPLY_PROP_CHARGE_QNOVO_ENABLE:
 		val->intval = 0;
 		if (!chg->qnovo_disable_votable)
@@ -1930,6 +1939,31 @@ static int smb5_batt_get_prop(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE:
 		val->intval = chg->fcc_stepper_enable;
+		break;
+	case POWER_SUPPLY_PROP_CAPACITY_LEVEL:
+		/* Stock forwards to the external gauge (ZUI15 @0xb5c908). */
+		rc = smblib_get_prop_from_exfg(chg,
+				POWER_SUPPLY_PROP_CAPACITY_LEVEL, val);
+		break;
+	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+		/*
+		 * Stock (ZUI15 @0xb5c9ac): 1 unless CHG_DISABLE votes
+		 * charging off; get_effective_result() is -EINVAL with
+		 * no votes, which stock treats as enabled (result < 1).
+		 */
+		val->intval =
+			get_effective_result(chg->chg_disable_votable) < 1;
+		break;
+	case POWER_SUPPLY_PROP_HAVE_EXFG:
+		rc = smblib_get_prop_have_exfg(chg, val);
+		break;
+	case POWER_SUPPLY_PROP_DEBUG_TEMP:
+		/*
+		 * Stock returns the seeded field (@0xb5c98c). Its
+		 * debug-switch side call (@0xb5d0a60 on exfg_psy) is
+		 * not reproduced: semantics unconfirmed, debug-only.
+		 */
+		val->intval = chg->debug_temp;
 		break;
 	default:
 		pr_err("batt power supply prop %d not supported\n", psp);
@@ -2038,6 +2072,19 @@ static int smb5_batt_set_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_FCC_STEPPER_ENABLE:
 		chg->fcc_stepper_enable = val->intval;
 		break;
+	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+		/* Stock (ZUI15 @0xb5d01c): 0 disables charging (USER vote). */
+		vote(chg->chg_disable_votable, USER_VOTER,
+				!val->intval, 0);
+		break;
+	case POWER_SUPPLY_PROP_DEBUG_TEMP:
+		chg->debug_temp = val->intval;
+		break;
+	case POWER_SUPPLY_PROP_RECHARGE_MV:
+		rc = smblib_set_prop_rechg_vbat_thresh(chg, val);
+		/* Stock stores the field on every path (@0xb5d0dc). */
+		chg->auto_recharge_vbat_mv = val->intval;
+		break;
 	default:
 		rc = -EINVAL;
 	}
@@ -2059,6 +2106,9 @@ static int smb5_batt_prop_is_writeable(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMITED:
 	case POWER_SUPPLY_PROP_STEP_CHARGING_ENABLED:
 	case POWER_SUPPLY_PROP_DIE_HEALTH:
+	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
+	case POWER_SUPPLY_PROP_DEBUG_TEMP:
+	case POWER_SUPPLY_PROP_RECHARGE_MV:
 		return 1;
 	default:
 		break;
@@ -2077,6 +2127,40 @@ static const struct power_supply_desc batt_psy_desc = {
 	.property_is_writeable = smb5_batt_prop_is_writeable,
 };
 
+/*
+ * Stock pps_charge (ZUI15 show_pps_charge @0xb5d2c8) is a manual
+ * device attribute on the battery psy device, not a
+ * POWER_SUPPLY_PROP_*: it appears under battery/ in sysfs but not
+ * in the psy uevent. Value: 2 when real_charger_type is USB_FLOAT,
+ * else 1 when PD is in PPS mode (pd_active == PD_PPS_ACTIVE),
+ * else 0; the computed value is cached back to the charger.
+ * store_pps_charge (@0xb5d340) ignores the input and returns count.
+ */
+static ssize_t pps_charge_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct power_supply *psy = dev_get_drvdata(dev);
+	struct smb_charger *chg = power_supply_get_drvdata(psy);
+	int val;
+
+	if (chg->real_charger_type == POWER_SUPPLY_TYPE_USB_FLOAT)
+		val = 2;
+	else
+		val = (chg->pd_active == POWER_SUPPLY_PD_PPS_ACTIVE);
+	chg->pps_charge = val;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", val);
+}
+
+static ssize_t pps_charge_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	return count;
+}
+
+static DEVICE_ATTR(pps_charge, 0644, pps_charge_show, pps_charge_store);
+
 static int smb5_init_batt_psy(struct smb5 *chip)
 {
 	struct power_supply_config batt_cfg = {};
@@ -2091,6 +2175,13 @@ static int smb5_init_batt_psy(struct smb5 *chip)
 	if (IS_ERR(chg->batt_psy)) {
 		pr_err("Couldn't register battery power supply\n");
 		return PTR_ERR(chg->batt_psy);
+	}
+
+	/* Stock creates pps_charge on the batt psy device here (@0xb5ab8c). */
+	rc = device_create_file(&chg->batt_psy->dev, &dev_attr_pps_charge);
+	if (rc < 0) {
+		pr_err("Couldn't create pps_charge sysfs rc=%d\n", rc);
+		return rc;
 	}
 
 	return rc;

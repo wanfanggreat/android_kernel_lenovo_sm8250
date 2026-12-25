@@ -972,6 +972,18 @@ int smblib_get_prop_from_exfg(struct smb_charger *chg,
 	return smblib_get_prop_from_bms(chg, psp, val);
 }
 
+/*
+ * Stock ZUI15 helper (@0xb5e340, called from the have_exfg branch of
+ * smb5_batt_get_prop): have_exfg is a live computation, not a stored
+ * flag: *val = (exfg_psy != NULL), return 0.
+ */
+int smblib_get_prop_have_exfg(struct smb_charger *chg,
+				union power_supply_propval *val)
+{
+	val->intval = (chg->exfg_psy != NULL);
+	return 0;
+}
+
 void smblib_scale_batt_capacity(struct smb_charger *chg,
 				union power_supply_propval *val)
 {
@@ -2522,6 +2534,64 @@ int smblib_set_prop_rechg_soc_thresh(struct smb_charger *chg,
 	chg->auto_recharge_soc = val->intval;
 
 	return rc;
+}
+
+/*
+ * Stock ZUI15 RECHARGE_MV set path (smb5_batt_set_prop @0xb5ce78):
+ * program CHGR_CFG2 VBAT-based recharge, the ADC VBAT threshold
+ * (VBAT_TO_VRAW_ADC, byte-swapped, as in smb5_configure_recharging)
+ * and the sample count, then re-select VBAT-based mode. The caller
+ * (batt set_prop) stores auto_recharge_vbat_mv unconditionally,
+ * matching stock, which stores the field on every path past the
+ * register writes (@0xb5d0dc), including write failures.
+ */
+int smblib_set_prop_rechg_vbat_thresh(struct smb_charger *chg,
+				const union power_supply_propval *val)
+{
+	int rc;
+	u32 temp;
+
+	rc = smblib_masked_write(chg, CHGR_CFG2_REG, RECHG_MASK,
+				val->intval ? VBAT_BASED_RECHG_BIT : 0);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't write to CHGR_CFG2_REG rc=%d\n",
+				rc);
+		return rc;
+	}
+
+	if (!val->intval)
+		return 0;
+
+	/* program the auto-recharge VBAT threshold */
+	temp = VBAT_TO_VRAW_ADC(val->intval);
+	temp = ((temp & 0xFF00) >> 8) | ((temp & 0xFF) << 8);
+	rc = smblib_batch_write(chg,
+		CHGR_ADC_RECHARGE_THRESHOLD_MSB_REG, (u8 *)&temp, 2);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't write to ADC_RECHARGE_THRESHOLD REG rc=%d\n",
+				rc);
+		return rc;
+	}
+
+	/* Program the sample count for VBAT based recharge to 3 */
+	rc = smblib_masked_write(chg, CHGR_NO_SAMPLE_TERM_RCHG_CFG_REG,
+				NO_OF_SAMPLE_FOR_RCHG,
+				2 << NO_OF_SAMPLE_FOR_RCHG_SHIFT);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't write to CHGR_NO_SAMPLE_FOR_TERM_RCHG_CFG rc=%d\n",
+				rc);
+		return rc;
+	}
+
+	rc = smblib_masked_write(chg, CHGR_CFG2_REG, RECHG_MASK,
+					VBAT_BASED_RECHG_BIT);
+	if (rc < 0) {
+		smblib_err(chg, "Couldn't write to CHGR_CFG2_REG rc=%d\n",
+				rc);
+		return rc;
+	}
+
+	return 0;
 }
 
 int smblib_run_aicl(struct smb_charger *chg, int type)
@@ -8268,6 +8338,9 @@ int smblib_init(struct smb_charger *chg)
 	INIT_DELAYED_WORK(&chg->pr_lock_clear_work,
 					smblib_pr_lock_clear_work);
 	timer_setup(&chg->apsd_timer, apsd_timer_cb, 0);
+
+	/* Stock smblib init seeds debug_temp to 250 (ZUI15 @0xb5d8f08). */
+	chg->debug_temp = 250;
 
 	INIT_DELAYED_WORK(&chg->role_reversal_check,
 					smblib_typec_role_check_work);
